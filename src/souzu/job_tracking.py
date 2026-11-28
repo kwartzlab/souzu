@@ -19,6 +19,7 @@ from souzu.bambu.errors import CANCELLED_ERROR_CODES, parse_error_code
 from souzu.bambu.mqtt import BambuMqttConnection, BambuStatusReport
 from souzu.config import CONFIG
 from souzu.slack.client import SlackApiError, SlackClient
+from souzu.status_light import LightStatus, StatusLights
 
 if TYPE_CHECKING:
     from souzu.status_board import StatusBoard
@@ -738,11 +739,25 @@ async def _job_tracking_lost(
     state.current_job = None
 
 
+def _restore_light(
+    lights: StatusLights, device: BambuDevice, state: PrinterState
+) -> None:
+    job = state.current_job
+    if job is None:
+        lights.update(device.device_id, LightStatus.DONE, claimed=False)
+        return
+    status = (
+        LightStatus.PAUSED if job.state == JobState.PAUSED else LightStatus.PRINTING
+    )
+    lights.update(device.device_id, status, claimed=job.owner is not None)
+
+
 async def monitor_printer_status(
     device: BambuDevice,
     connection: BambuMqttConnection,
     slack: SlackClient,
     job_registry: JobRegistry,
+    lights: StatusLights,
     status_board: "StatusBoard | None" = None,
 ) -> None:
     """
@@ -769,6 +784,7 @@ async def monitor_printer_status(
         state.connection = connection
         if status_board is not None:
             status_board.register(device, state)
+        _restore_light(lights, device, state)
 
         try:
             async with connection.subscribe() as reports:
@@ -785,16 +801,35 @@ async def monitor_printer_status(
                             await _job_started(
                                 slack, report, state, device, job_registry
                             )
+                            lights.update(
+                                device.device_id, LightStatus.PRINTING, claimed=False
+                            )
                         case (PrintJob(state=JobState.RUNNING), 'PAUSE', _):
                             await _job_paused(slack, report, state, device)
+                            lights.update(
+                                device.device_id,
+                                LightStatus.ERROR
+                                if report.print_error
+                                else LightStatus.PAUSED,
+                            )
                         case (PrintJob(state=JobState.PAUSED), 'RUNNING', _):
                             await _job_resumed(slack, report, state, device)
+                            lights.update(device.device_id, LightStatus.PRINTING)
                         case (PrintJob(), 'FINISH', _):
                             await _job_completed(slack, report, state, device)
+                            lights.update(
+                                device.device_id, LightStatus.DONE, claimed=False
+                            )
                         case (PrintJob(), 'FAILED', _):
                             await _job_failed(slack, report, state, device)
+                            lights.update(
+                                device.device_id, LightStatus.CANCELLED, claimed=False
+                            )
                         case (PrintJob(), 'IDLE', _):
                             await _job_tracking_lost(slack, report, state, device)
+                            lights.update(
+                                device.device_id, LightStatus.CANCELLED, claimed=False
+                            )
                         case _:
                             continue
                     if status_board is not None:

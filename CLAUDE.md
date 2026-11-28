@@ -47,6 +47,12 @@ After each session working with this repository, update this file with any impor
 - A new message replaces the board only for edit errors in `_REPLACE_ON_ERRORS`; `SlackApiError.error` holds Slack's error code
 - `/souzu status` (and bare `/souzu`) is in the same command handler as `/souzu config`, because Bolt runs only one listener for a command
 
+## Status Lights
+- `src/souzu/status_light.py` publishes to a Kwartz3dPStatus controller (its own MQTT broker, no auth). The firmware project accepts no LLM-written contributions, so only read it
+- The controller keeps no state across reboots, so `StatusLights` sends all states again every minute and after each reconnect. Send `print_status` before `claim_status`: a terminal status clears the claim
+- Job tracking calls `lights.update(...)` in the `monitor_printer_status` match arms; the claim handler sets `claimed=True`
+- Tests that run `importlib.reload(souzu.config)` replace classes that other modules already imported. Use `runpy.run_module` instead
+
 ## Code Style Guidelines
 - Type hints required for all functions (`disallow_untyped_defs = true`)
 - Line length: 88 characters

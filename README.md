@@ -31,6 +31,26 @@ Put a configuration file in `~/.config/souzu.json`:
 }
 ```
 
+### Status lights
+
+Souzu can drive a [Kwartzlab 3D printer status light](https://github.com/kwartzlab/Kwartz3dPStatus) controller. Give the controller's address, and give each printer the number that the controller knows it by (1 to 9):
+
+```json
+{
+  "printers": {
+    "PRINTER_SERIAL_NUMBER": {
+      "access_code": "ACCESS_CODE",
+      "status_light_id": 1
+    }
+  },
+  "status_light": {
+    "host": "CONTROLLER_IP_ADDRESS"
+  }
+}
+```
+
+The light shows whether a print is running, and whether someone has claimed it in Slack. Souzu sends the full state again every minute, so the lights recover after the controller restarts. Printers without a `status_light_id` are skipped.
+
 ### Editing the config over Slack
 
 With socket mode enabled (both `access_token` and `app_token` set), members of the admin user group (`slack.admin_user_group`, default `3dprinterteam`) can manage the config with a slash command:

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pytest_mock import MockerFixture
 
+from souzu.bambu.discovery import BambuDevice
 from souzu.bambu.mqtt import BambuMqttConnection
 from souzu.job_tracking import JobRegistry, JobState, PrinterState, PrintJob
 from souzu.slack.client import SlackClient
@@ -15,6 +16,9 @@ from souzu.slack.handlers import (
     register_admin_check_handler,
     register_job_handlers,
 )
+from souzu.status_light import LightStatus, StatusLights
+
+_NO_LIGHTS = StatusLights(None, {})
 
 
 def _make_mock_app_and_slack() -> tuple[MagicMock, MagicMock, dict[str, Any]]:
@@ -64,6 +68,12 @@ def job_registry_with_job() -> tuple[JobRegistry, str, AsyncMock]:
         slack_thread_ts=thread_ts,
     )
     mock_conn = AsyncMock(spec=BambuMqttConnection)
+    mock_conn.device = BambuDevice(
+        device_id="SERIAL1",
+        device_name="Test Printer",
+        ip_address="192.168.1.100",
+        filename_prefix="SERIAL1",
+    )
     state = PrinterState(current_job=job, connection=mock_conn)
     registry: JobRegistry = {thread_ts: state}
     return registry, thread_ts, mock_conn
@@ -72,14 +82,14 @@ def job_registry_with_job() -> tuple[JobRegistry, str, AsyncMock]:
 class TestRegisterJobHandlers:
     def test_registers_claim_action(self) -> None:
         mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, {})
+        register_job_handlers(mock_slack, {}, _NO_LIGHTS)
         assert "claim_print" in handlers
 
     def test_skips_when_no_app(self) -> None:
         mock_slack = MagicMock(spec=SlackClient)
         mock_slack.app = None
         # Should not raise
-        register_job_handlers(mock_slack, {})
+        register_job_handlers(mock_slack, {}, _NO_LIGHTS)
 
 
 class TestClaimHandler:
@@ -89,7 +99,7 @@ class TestClaimHandler:
     ) -> None:
         registry, thread_ts, _mock_conn = job_registry_with_job
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -128,6 +138,25 @@ class TestClaimHandler:
         assert "<@U999>" in notify_kwargs["text"]
 
     @pytest.mark.asyncio
+    async def test_claim_marks_light_claimed(
+        self, job_registry_with_job: tuple[JobRegistry, str, AsyncMock]
+    ) -> None:
+        registry, thread_ts, _mock_conn = job_registry_with_job
+        lights = StatusLights(None, {"SERIAL1": 4})
+        lights.update("SERIAL1", LightStatus.PRINTING, claimed=False)
+        _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
+        register_job_handlers(mock_slack, registry, lights)
+
+        await handlers["claim_print"](
+            ack=AsyncMock(), body=_make_body(thread_ts), client=AsyncMock()
+        )
+
+        state = lights.state_for("SERIAL1")
+        assert state is not None
+        assert state.status == LightStatus.PRINTING
+        assert state.claimed
+
+    @pytest.mark.asyncio
     async def test_rejects_second_claimant(
         self, job_registry_with_job: tuple[JobRegistry, str, AsyncMock]
     ) -> None:
@@ -137,7 +166,7 @@ class TestClaimHandler:
         state.current_job.owner = "U111"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -158,7 +187,7 @@ class TestClaimHandler:
     async def test_unknown_thread_ts(self) -> None:
         registry: JobRegistry = {}
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -176,7 +205,7 @@ class TestClaimHandler:
         registry: JobRegistry = {thread_ts: state}
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -256,7 +285,7 @@ class TestActionHandlers:
         state.current_job.owner = "U_OWNER"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -285,7 +314,7 @@ class TestActionHandlers:
         state.current_job.owner = "U_OWNER"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -310,7 +339,7 @@ class TestActionHandlers:
         state.current_job.owner = "U_OWNER"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -336,7 +365,7 @@ class TestActionHandlers:
         state.connection = None
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -361,7 +390,7 @@ class TestActionHandlers:
         mock_conn.pause.side_effect = RuntimeError("Not connected")
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -393,7 +422,7 @@ class TestActionHandlers:
         mocker.patch.object(PrinterState, "camera_client", return_value=mock_camera)
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -427,7 +456,7 @@ class TestActionHandlers:
         mocker.patch.object(PrinterState, "camera_client", return_value=None)
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -456,7 +485,7 @@ class TestActionHandlers:
         mocker.patch.object(PrinterState, "camera_client", return_value=mock_camera)
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -480,7 +509,7 @@ class TestActionHandlers:
         state.current_job.owner = "U_OWNER"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -508,7 +537,7 @@ class TestActionHandlers:
         state.current_job.owner = "U_OWNER"
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -527,7 +556,7 @@ class TestActionHandlers:
     async def test_unknown_job(self) -> None:
         """Action on unknown thread returns silently."""
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, {})
+        register_job_handlers(mock_slack, {}, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -545,7 +574,7 @@ class TestActionHandlers:
         registry: JobRegistry = {thread_ts: PrinterState(current_job=None)}
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -560,7 +589,7 @@ class TestActionHandlers:
     async def test_all_four_action_handlers_registered(self) -> None:
         """Verify all four action handlers are registered."""
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, {})
+        register_job_handlers(mock_slack, {}, _NO_LIGHTS)
 
         assert "print_pause" in handlers
         assert "print_resume" in handlers
@@ -580,7 +609,7 @@ class TestActionHandlers:
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
         mock_slack.is_user_in_group = AsyncMock(return_value=True)
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -607,7 +636,7 @@ class TestActionHandlers:
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
         mock_slack.is_user_in_group = AsyncMock(return_value=True)
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -638,7 +667,7 @@ class TestActionHandlers:
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
         mock_slack.is_user_in_group = AsyncMock(return_value=True)
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -667,7 +696,7 @@ class TestActionHandlers:
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
         mock_slack.is_user_in_group = AsyncMock(return_value=True)
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()
@@ -690,7 +719,7 @@ class TestActionHandlers:
         assert state.current_job.owner is None
 
         _mock_app, mock_slack, handlers = _make_mock_app_and_slack()
-        register_job_handlers(mock_slack, registry)
+        register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
         mock_client = AsyncMock()

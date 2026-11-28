@@ -26,6 +26,7 @@ def _current() -> ConfigDict:
                 "access_code": "12345678",
                 "filename_prefix": None,
                 "ip_address": None,
+                "status_light_id": None,
             },
         },
         "slack": {
@@ -35,6 +36,7 @@ def _current() -> ConfigDict:
             "error_notification_channel": "C_ERR",
             "admin_user_group": "3dprinterteam",
         },
+        "status_light": None,
         "timezone": "America/Toronto",
     }
 

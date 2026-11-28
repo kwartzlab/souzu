@@ -2,7 +2,7 @@ import json
 import logging
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from attrs import frozen
+from attrs import Attribute, field, frozen
 from cattrs import Converter
 from xdg_base_dirs import xdg_config_home
 
@@ -18,6 +18,18 @@ def _convert_timezone(tz_str: str, _: type[ZoneInfo]) -> ZoneInfo:
         return ZoneInfo('UTC')
 
 
+class ConfigValueError(ValueError):
+    """A config value is invalid. The message is safe to show to admins."""
+
+
+def _validate_status_light_id(
+    _: object, attribute: "Attribute[int | None]", value: int | None
+) -> None:
+    # The controller firmware has slots for printers 1 to 9 only.
+    if value is not None and not 1 <= value <= 9:
+        raise ConfigValueError(f"{attribute.name} must be from 1 to 9, got {value}")
+
+
 SERIALIZER = Converter()
 SERIALIZER.register_structure_hook(ZoneInfo, _convert_timezone)
 SERIALIZER.register_unstructure_hook(ZoneInfo, str)
@@ -28,6 +40,15 @@ class PrinterConfig:
     access_code: str
     filename_prefix: str | None = None
     ip_address: str | None = None
+    status_light_id: int | None = field(
+        default=None, validator=_validate_status_light_id
+    )
+
+
+@frozen
+class StatusLightConfig:
+    host: str
+    port: int = 1883
 
 
 @frozen
@@ -43,6 +64,7 @@ class SlackConfig:
 class Config:
     printers: dict[str, PrinterConfig] = {}
     slack: SlackConfig = SlackConfig()
+    status_light: StatusLightConfig | None = None
     timezone: ZoneInfo = ZoneInfo("UTC")
 
 

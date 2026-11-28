@@ -1,9 +1,11 @@
 """Tests for the job_tracking module."""
 
+import json
 from collections.abc import AsyncIterator
 from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
@@ -35,6 +37,9 @@ from souzu.job_tracking import (
 )
 from souzu.slack.client import SlackApiError, SlackClient
 from souzu.status_board import StatusBoard
+from souzu.status_light import LightState, LightStatus, StatusLights
+
+_NO_LIGHTS = StatusLights(None, {})
 
 
 def test_job_state_enum() -> None:
@@ -621,7 +626,7 @@ async def test_monitor_printer_status(mocker: MockerFixture) -> None:
     mocker.patch("souzu.job_tracking._job_resumed", mock_job_resumed)
     mocker.patch("souzu.job_tracking._job_completed", mock_job_completed)
 
-    await monitor_printer_status(device, mock_connection, mock_slack, {})
+    await monitor_printer_status(device, mock_connection, mock_slack, {}, _NO_LIGHTS)
 
     mock_state_dir.mkdir.assert_called_once_with(exist_ok=True, parents=True)
     mock_state_file.exists.assert_called_once()
@@ -679,7 +684,12 @@ async def test_monitor_printer_status_updates_status_board(
     status_board = MagicMock(spec=StatusBoard)
 
     await monitor_printer_status(
-        device, mock_connection, AsyncMock(spec=SlackClient), {}, status_board
+        device,
+        mock_connection,
+        AsyncMock(spec=SlackClient),
+        {},
+        _NO_LIGHTS,
+        status_board,
     )
 
     status_board.register.assert_called_once()
@@ -744,7 +754,7 @@ async def test_monitor_printer_status_load_existing_state(
     mocker.patch("souzu.job_tracking._STATE_DIR", mock_state_dir)
     mocker.patch("souzu.job_tracking._job_completed", mock_job_completed)
 
-    await monitor_printer_status(device, mock_connection, mock_slack, {})
+    await monitor_printer_status(device, mock_connection, mock_slack, {}, _NO_LIGHTS)
 
     mock_state_file.exists.assert_called_once()
     mock_state_file.open.assert_called()
@@ -780,7 +790,7 @@ async def test_monitor_printer_status_exception_handling(
 
     mocker.patch("souzu.job_tracking._STATE_DIR", mock_state_dir)
 
-    await monitor_printer_status(device, mock_connection, mock_slack, {})
+    await monitor_printer_status(device, mock_connection, mock_slack, {}, _NO_LIGHTS)
 
     mock_logging.exception.assert_called_once()
     assert "Error while monitoring printer" in mock_logging.exception.call_args[0][0]
@@ -809,7 +819,147 @@ async def test_monitor_printer_status_cancelled_error(mocker: MockerFixture) -> 
     mocker.patch("souzu.job_tracking._STATE_DIR", mock_state_dir)
 
     with pytest.raises(CancelledError):
-        await monitor_printer_status(device, mock_connection, mock_slack, {})
+        await monitor_printer_status(
+            device, mock_connection, mock_slack, {}, _NO_LIGHTS
+        )
+
+
+def _light_test_device() -> BambuDevice:
+    return BambuDevice(
+        device_id="SERIAL1",
+        device_name="Test Printer",
+        ip_address="192.168.1.100",
+        filename_prefix="light_test",
+    )
+
+
+def _connection_yielding(*reports: BambuStatusReport) -> MagicMock:
+    async def aiter_reports(*args: object) -> AsyncIterator[BambuStatusReport]:
+        for report in reports:
+            yield report
+
+    subscription = MagicMock()
+    subscription.__aiter__ = aiter_reports
+    connection = MagicMock(spec=BambuMqttConnection)
+    connection.subscribe.return_value.__aenter__.return_value = subscription
+    return connection
+
+
+def _record_lights(
+    mocker: MockerFixture, lights: StatusLights, device_id: str
+) -> list[LightState | None]:
+    """Record the light state of a device after each update."""
+    seen: list[LightState | None] = []
+    original = lights.update
+
+    def update(*args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        original(*args, **kwargs)
+        seen.append(lights.state_for(device_id))
+
+    mocker.patch.object(lights, "update", side_effect=update)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_monitor_printer_status_updates_lights(
+    mocker: MockerFixture, tmp_path: Path
+) -> None:
+    mocker.patch("souzu.job_tracking._STATE_DIR", AsyncPath(tmp_path))
+    mock_slack = AsyncMock(spec=SlackClient)
+    mock_slack.post_to_channel.return_value = "111.000"
+    mock_slack.post_to_thread.return_value = "111.001"
+    lights = StatusLights(None, {"SERIAL1": 2})
+    seen = _record_lights(mocker, lights, "SERIAL1")
+
+    connection = _connection_yielding(
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=60),
+        BambuStatusReport(gcode_state="PAUSE", mc_remaining_time=50, print_error=0),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=50),
+        BambuStatusReport(
+            gcode_state="PAUSE", mc_remaining_time=40, print_error=0x07008011
+        ),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=40),
+        BambuStatusReport(gcode_state="FINISH", mc_remaining_time=0),
+    )
+
+    await monitor_printer_status(
+        _light_test_device(), connection, mock_slack, {}, lights
+    )
+
+    assert seen == [
+        LightState(LightStatus.DONE, claimed=False),
+        LightState(LightStatus.PRINTING, claimed=False),
+        LightState(LightStatus.PAUSED, claimed=False),
+        LightState(LightStatus.PRINTING, claimed=False),
+        LightState(LightStatus.ERROR, claimed=False),
+        LightState(LightStatus.PRINTING, claimed=False),
+        LightState(LightStatus.DONE, claimed=False),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "end_report",
+    [
+        BambuStatusReport(gcode_state="FAILED", print_error=0x0300400C),
+        BambuStatusReport(gcode_state="FAILED", print_error=0x07008011),
+        BambuStatusReport(gcode_state="IDLE"),
+    ],
+    ids=["cancelled", "failed", "tracking_lost"],
+)
+async def test_monitor_printer_status_light_off_when_job_ends_early(
+    mocker: MockerFixture, tmp_path: Path, end_report: BambuStatusReport
+) -> None:
+    mocker.patch("souzu.job_tracking._STATE_DIR", AsyncPath(tmp_path))
+    mock_slack = AsyncMock(spec=SlackClient)
+    mock_slack.post_to_channel.return_value = "111.000"
+    mock_slack.post_to_thread.return_value = "111.001"
+    lights = StatusLights(None, {"SERIAL1": 2})
+    lights.update("SERIAL1", claimed=True)
+
+    connection = _connection_yielding(
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=60),
+        end_report,
+    )
+
+    await monitor_printer_status(
+        _light_test_device(), connection, mock_slack, {}, lights
+    )
+
+    assert lights.state_for("SERIAL1") == LightState(
+        LightStatus.CANCELLED, claimed=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_monitor_printer_status_restores_light_from_state_file(
+    mocker: MockerFixture, tmp_path: Path
+) -> None:
+    from souzu.job_tracking import _STATE_SERIALIZER
+
+    mocker.patch("souzu.job_tracking._STATE_DIR", AsyncPath(tmp_path))
+    saved = PrinterState(
+        current_job=PrintJob(
+            duration=timedelta(hours=1),
+            state=JobState.PAUSED,
+            slack_thread_ts="111.000",
+            owner="U123",
+        )
+    )
+    (tmp_path / "job.light_test.json").write_text(
+        json.dumps(_STATE_SERIALIZER.unstructure(saved))
+    )
+    lights = StatusLights(None, {"SERIAL1": 2})
+
+    await monitor_printer_status(
+        _light_test_device(),
+        _connection_yielding(),
+        AsyncMock(spec=SlackClient),
+        {},
+        lights,
+    )
+
+    assert lights.state_for("SERIAL1") == LightState(LightStatus.PAUSED, claimed=True)
 
 
 def test_job_state_unstructure() -> None:

@@ -27,6 +27,7 @@ from souzu.slack.client import SlackClient
 from souzu.slack.config_handlers import register_config_handlers
 from souzu.slack.handlers import register_admin_check_handler, register_job_handlers
 from souzu.status_board import StatusBoard
+from souzu.status_light import StatusLights
 
 
 def _build_startup_blocks(text: str) -> list[dict[str, object]]:
@@ -66,11 +67,15 @@ async def notify_startup(slack: SlackClient) -> str | None:
 
 
 async def inner_loop(
-    slack: SlackClient, job_registry: JobRegistry, status_board: StatusBoard
+    slack: SlackClient,
+    job_registry: JobRegistry,
+    status_board: StatusBoard,
+    lights: StatusLights,
 ) -> None:
     queue = Queue[BambuDevice]()
     async with TaskGroup() as tg, AsyncExitStack() as stack:
         tg.create_task(discover_bambu_devices(queue, max_time=timedelta(minutes=1)))
+        tg.create_task(lights.run())
         while True:
             device = await queue.get()
             logging.info(f"Found device {device.device_name} at {device.ip_address}")
@@ -81,7 +86,7 @@ async def inner_loop(
                 tg.create_task(log_reports(device, connection))
                 tg.create_task(
                     monitor_printer_status(
-                        device, connection, slack, job_registry, status_board
+                        device, connection, slack, job_registry, lights, status_board
                     )
                 )
             except Exception:
@@ -93,6 +98,7 @@ async def inner_loop(
 
 async def monitor() -> None:
     job_registry: JobRegistry = {}
+    lights = StatusLights.from_config(CONFIG)
 
     async with SlackClient(
         access_token=CONFIG.slack.access_token,
@@ -103,7 +109,7 @@ async def monitor() -> None:
         status_board = StatusBoard(slack)
 
         if slack.app:
-            register_job_handlers(slack, job_registry)
+            register_job_handlers(slack, job_registry, lights)
             register_admin_check_handler(slack)
             # systemd sets INVOCATION_ID, and the unit has Restart=always, so a
             # clean exit is sufficient to restart with the new config.
@@ -124,7 +130,7 @@ async def monitor() -> None:
 
         status_board.start()
         tasks: list[Task[object]] = [
-            create_task(inner_loop(slack, job_registry, status_board)),
+            create_task(inner_loop(slack, job_registry, status_board, lights)),
             create_task(exit_event.wait()),
         ]
 

@@ -1,6 +1,10 @@
 import json
-from unittest.mock import MagicMock, patch
+import runpy
+from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import pytest
 
 from souzu.config import (
     SERIALIZER,
@@ -325,18 +329,18 @@ def test_slack_config_with_app_token() -> None:
     assert config.slack.access_token == "xoxb-test"
 
 
-@patch("souzu.config.CONFIG_FILE")
-def test_config_loading_file_not_exists(mock_config_file: MagicMock) -> None:
+def test_config_loading_file_not_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Test loading default configuration when file doesn't exist."""
-    mock_config_file.exists.return_value = False
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
 
-    import importlib
+    # Run the module in a new namespace. A reload would replace the classes
+    # that other modules have already imported.
+    namespace = runpy.run_module("souzu.config")
+    config = namespace["CONFIG"]
 
-    import souzu.config
-
-    importlib.reload(souzu.config)
-
-    assert souzu.config.CONFIG.printers == {}
-    assert souzu.config.CONFIG.slack.access_token is None
-    assert isinstance(souzu.config.CONFIG.timezone, ZoneInfo)
-    assert str(souzu.config.CONFIG.timezone) == "UTC"
+    assert config.printers == {}
+    assert config.slack.access_token is None
+    assert isinstance(config.timezone, ZoneInfo)
+    assert str(config.timezone) == "UTC"

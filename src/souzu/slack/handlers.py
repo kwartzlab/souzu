@@ -14,6 +14,7 @@ from souzu.job_tracking import (
     available_actions,
     build_actions_blocks,
 )
+from souzu.status_light import StatusLights
 
 _ACTION_NAMES: dict[JobAction, str] = {
     JobAction.PAUSE: "Pause",
@@ -42,7 +43,11 @@ async def can_control_job(
     return await slack.is_user_in_group(user_id, admin_group)
 
 
-def register_job_handlers(slack: "SlackClient", job_registry: JobRegistry) -> None:
+def register_job_handlers(
+    slack: "SlackClient",
+    job_registry: JobRegistry,
+    lights: StatusLights,
+) -> None:
     """Register interactive handlers on the Bolt app for job-related actions.
 
     Does nothing if socket mode is not available (slack.app is None).
@@ -79,6 +84,8 @@ def register_job_handlers(slack: "SlackClient", job_registry: JobRegistry) -> No
 
         job.owner = user_id
         logging.info(f"Print claimed by {user_name} ({user_id})")
+        if state.connection is not None:
+            lights.update(state.connection.device.device_id, claimed=True)
 
         channel_id = body["channel"]["id"]
         message_text = message.get("text", "Print job")

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cattrs import BaseValidationError, Converter, transform_error
 from cattrs.v import format_exception
 
-from souzu.config import CONFIG_FILE, Config
+from souzu.config import CONFIG_FILE, Config, ConfigValueError
 
 _REDACTED_PATTERN = re.compile(r"^<redacted.*>$")
 # Secrets shorter than this show no suffix, because 4 characters are a large
@@ -28,12 +28,12 @@ class ConfigUpdateError(Exception):
     """Raised when a submitted config cannot be applied."""
 
 
-class _TimezoneError(ValueError):
+class _TimezoneError(ConfigValueError):
     pass
 
 
 def _format_exception(exc: BaseException, type_: type | None) -> str:
-    if isinstance(exc, _TimezoneError):
+    if isinstance(exc, ConfigValueError):
         return str(exc)
     return format_exception(exc, type_)
 
