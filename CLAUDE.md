@@ -40,6 +40,13 @@ After each session working with this repository, update this file with any impor
 - Bolt view submissions must `ack()` within 3 seconds; validation errors go back through `ack(response_action="errors", ...)`
 - Test harnesses capture `app.command` / `app.view` / `app.action` decorators into a dict and call the handlers directly
 
+## Status Board
+- `src/souzu/status_board.py` keeps one pinned message in the print notification channel, edited with `chat.update` (edits do not notify). Its channel and `ts` persist in `$XDG_STATE_HOME/souzu/status_board.json`
+- `monitor_printer_status` calls `StatusBoard.register` once and `changed()` after each report that causes a transition; reports that match no transition `continue` before that call
+- ETAs use Slack `<!date^…>` tokens so the text does not go stale between edits. Do not add user mentions to the board: an edit that adds a mention can notify the user
+- A new message replaces the board only for edit errors in `_REPLACE_ON_ERRORS`; `SlackApiError.error` holds Slack's error code
+- `/souzu status` (and bare `/souzu`) is in the same command handler as `/souzu config`, because Bolt runs only one listener for a command
+
 ## Code Style Guidelines
 - Type hints required for all functions (`disallow_untyped_defs = true`)
 - Line length: 88 characters

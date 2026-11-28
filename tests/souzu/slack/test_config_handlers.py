@@ -1,6 +1,7 @@
 """Tests for souzu.slack.config_handlers."""
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -20,7 +21,13 @@ APP_TOKEN = "xapp-1-A000-1234567890-wxyz"
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, mocker: MockerFixture, is_admin: bool) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+        is_admin: bool,
+        render_status: Callable[[], tuple[str, list[dict[str, Any]]]] | None = None,
+    ) -> None:
         self.config_file = tmp_path / "souzu.json"
         self.config_file.write_text(
             json.dumps(
@@ -60,7 +67,12 @@ class _Harness:
         self.slack.is_user_in_group = AsyncMock(return_value=is_admin)
         self.slack.post_to_channel = AsyncMock()
         self.request_restart = MagicMock(spec=lambda: None)
-        register_config_handlers(self.slack, self.request_restart, self.config_file)
+        register_config_handlers(
+            self.slack,
+            self.request_restart,
+            self.config_file,
+            render_status=render_status,
+        )
 
         self.ack = AsyncMock()
         self.respond = AsyncMock()
@@ -100,6 +112,48 @@ def test_skips_when_no_app() -> None:
     mock_slack = MagicMock(spec=SlackClient)
     mock_slack.app = None
     register_config_handlers(mock_slack, None)
+
+
+_STATUS_BLOCKS = [{"type": "section", "text": {"type": "mrkdwn", "text": "status"}}]
+
+
+@pytest.fixture
+def with_status(tmp_path: Path, mocker: MockerFixture) -> _Harness:
+    return _Harness(
+        tmp_path,
+        mocker,
+        is_admin=False,
+        render_status=lambda: ("Printer status", _STATUS_BLOCKS),
+    )
+
+
+class TestStatusCommand:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["", "status", " status "])
+    async def test_shows_status_to_anyone(
+        self, with_status: _Harness, text: str
+    ) -> None:
+        await with_status.command(text)
+        with_status.ack.assert_awaited_once()
+        with_status.respond.assert_awaited_once_with(
+            text="Printer status", blocks=_STATUS_BLOCKS
+        )
+        with_status.slack.is_user_in_group.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_extra_arguments_show_usage(self, with_status: _Harness) -> None:
+        await with_status.command("status now")
+        assert "Usage" in with_status.respond.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_usage_lists_status(self, with_status: _Harness) -> None:
+        await with_status.command("help")
+        assert "/souzu status" in with_status.respond.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_without_status_board_shows_usage(self, admin: _Harness) -> None:
+        await admin.command("status")
+        assert "Usage" in admin.respond.call_args.args[0]
 
 
 class TestCommand:

@@ -42,6 +42,14 @@ A saved change is validated, the previous file is kept as `souzu.json.bak`, and 
 
 This requires a `/souzu` slash command in the Slack app configuration, which adds the `commands` bot scope. Reinstall the app to the workspace after adding it.
 
+### Printer status board
+
+Souzu keeps a pinned message in the print notification channel that shows which printers are available, and when the next busy printer will be done. It edits the message when a printer changes state, so the updates do not notify anyone. When Souzu stops, it changes the message to say that printer status is unknown.
+
+To pin the message, the Slack app needs the `pins:write` bot scope. Without it, the message still updates, and you can pin it yourself. A channel bookmark that links to the message also makes it easy to find.
+
+With socket mode enabled, `/souzu status` (or a bare `/souzu`) shows the same status as a reply that only you can see.
+
 ## Installation
 
 Install [uv](https://github.com/astral-sh/uv).

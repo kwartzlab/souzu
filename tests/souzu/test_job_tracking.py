@@ -3,11 +3,13 @@
 from collections.abc import AsyncIterator
 from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
 import pytz
+from anyio import Path as AsyncPath
 from pytest_mock import MockerFixture
 
 from souzu.bambu.camera import P1CameraClient
@@ -32,6 +34,7 @@ from souzu.job_tracking import (
     monitor_printer_status,
 )
 from souzu.slack.client import SlackApiError, SlackClient
+from souzu.status_board import StatusBoard
 
 
 def test_job_state_enum() -> None:
@@ -633,6 +636,57 @@ async def test_monitor_printer_status(mocker: MockerFixture) -> None:
 
     mock_state_file.open.assert_called()
     mock_open_cm.write.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_monitor_printer_status_updates_status_board(
+    mocker: MockerFixture, tmp_path: Path
+) -> None:
+    """The board learns of the printer, and of each state transition only."""
+    device = BambuDevice(
+        device_id="TEST123",
+        device_name="Test Printer",
+        ip_address="192.168.1.100",
+        filename_prefix="test_printer",
+    )
+    reports = [
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=None),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=120),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=110),
+        BambuStatusReport(gcode_state="FINISH", mc_remaining_time=0),
+    ]
+
+    async def report_stream() -> AsyncIterator[BambuStatusReport]:
+        for report in reports:
+            yield report
+
+    mock_connection = MagicMock(spec=BambuMqttConnection)
+    mock_connection.subscribe.return_value.__aenter__.return_value = report_stream()
+
+    async def start(
+        slack: object, report: object, state: PrinterState, *args: object
+    ) -> None:
+        state.current_job = PrintJob(duration=timedelta(hours=2))
+
+    async def complete(
+        slack: object, report: object, state: PrinterState, *args: object
+    ) -> None:
+        state.current_job = None
+
+    mocker.patch("souzu.job_tracking._STATE_DIR", AsyncPath(tmp_path))
+    mocker.patch("souzu.job_tracking._job_started", side_effect=start)
+    mocker.patch("souzu.job_tracking._job_completed", side_effect=complete)
+    status_board = MagicMock(spec=StatusBoard)
+
+    await monitor_printer_status(
+        device, mock_connection, AsyncMock(spec=SlackClient), {}, status_board
+    )
+
+    status_board.register.assert_called_once()
+    registered_device, registered_state = status_board.register.call_args.args
+    assert registered_device == device
+    assert isinstance(registered_state, PrinterState)
+    assert status_board.changed.call_count == 2
 
 
 @pytest.mark.asyncio

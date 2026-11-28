@@ -4,7 +4,7 @@ from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
 from enum import Enum
 from math import ceil
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import Path as AsyncPath
 from attrs import define
@@ -19,6 +19,9 @@ from souzu.bambu.errors import CANCELLED_ERROR_CODES, parse_error_code
 from souzu.bambu.mqtt import BambuMqttConnection, BambuStatusReport
 from souzu.config import CONFIG
 from souzu.slack.client import SlackApiError, SlackClient
+
+if TYPE_CHECKING:
+    from souzu.status_board import StatusBoard
 
 _ONE_MINUTE = timedelta(minutes=1)
 _FIVE_MINUTES = timedelta(minutes=5)
@@ -192,27 +195,37 @@ def _format_date_time(time: datetime) -> str:
     return time.strftime(_DATE_TIME_FORMAT).lstrip('0')
 
 
-def _format_eta(eta: datetime) -> str:
+def round_eta(eta: datetime) -> tuple[datetime, bool]:
     """
-    Return a human-readable string representing the finish time of the print job.
+    Round the finish time of a print job up. Round by more when the finish is
+    further away, because the estimate is less accurate then.
 
-    Add a fudge factor to account for estimation error.
+    Also return True if the finish is far enough away that the caller should
+    show the date.
     """
 
     duration = eta - datetime.now(tz=CONFIG.timezone)
 
     if duration < _ONE_MINUTE:
-        return _format_time(_round_up(eta, _ONE_MINUTE))
+        return _round_up(eta, _ONE_MINUTE), False
     elif duration < _FIFTY_FIVE_MINUTES:
-        return _format_time(_round_up(eta, _FIVE_MINUTES))
+        return _round_up(eta, _FIVE_MINUTES), False
     elif duration < _EIGHT_HOURS:
-        return _format_time(_round_up(eta, _HALF_HOUR))
+        return _round_up(eta, _HALF_HOUR), False
     else:
-        rounded_eta = _round_up(eta, _ONE_HOUR)
-        if rounded_eta.date() != datetime.now(tz=CONFIG.timezone).date():
-            return _format_date_time(rounded_eta)
-        else:
-            return _format_time(rounded_eta)
+        return _round_up(eta, _ONE_HOUR), True
+
+
+def _format_eta(eta: datetime) -> str:
+    """
+    Return a human-readable string representing the finish time of the print job.
+    """
+
+    rounded_eta, far = round_eta(eta)
+    if far and rounded_eta.date() != datetime.now(tz=CONFIG.timezone).date():
+        return _format_date_time(rounded_eta)
+    else:
+        return _format_time(rounded_eta)
 
 
 def _should_adopt(
@@ -730,6 +743,7 @@ async def monitor_printer_status(
     connection: BambuMqttConnection,
     slack: SlackClient,
     job_registry: JobRegistry,
+    status_board: "StatusBoard | None" = None,
 ) -> None:
     """
     Subscribe to events from the given printer and report on print status.
@@ -753,6 +767,8 @@ async def monitor_printer_status(
             state = PrinterState()
 
         state.connection = connection
+        if status_board is not None:
+            status_board.register(device, state)
 
         try:
             async with connection.subscribe() as reports:
@@ -764,7 +780,7 @@ async def monitor_printer_status(
                     ):
                         case (_, 'RUNNING', None | 0):
                             # wait until we get the remaining time
-                            pass
+                            continue
                         case (None, 'RUNNING', _):
                             await _job_started(
                                 slack, report, state, device, job_registry
@@ -779,6 +795,10 @@ async def monitor_printer_status(
                             await _job_failed(slack, report, state, device)
                         case (PrintJob(), 'IDLE', _):
                             await _job_tracking_lost(slack, report, state, device)
+                        case _:
+                            continue
+                    if status_board is not None:
+                        status_board.changed()
         finally:
             serialized = json.dumps(_STATE_SERIALIZER.unstructure(state))
             async with await state_file.open('w') as f:

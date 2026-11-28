@@ -7,7 +7,9 @@ import pytest
 from pytest_mock import MockerFixture
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
+from slack_sdk.errors import SlackApiError as SdkApiError
 from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse as SlackResponse
 
 from souzu.slack.client import SlackApiError, SlackClient
 
@@ -146,6 +148,74 @@ class TestAccessTokenOnlyMode:
         mock_web_client.chat_update.assert_awaited_once_with(
             channel="C123", ts="1234.5678", text="updated"
         )
+
+    @pytest.mark.asyncio
+    async def test_api_error_carries_error_code(
+        self, mock_web_client: MagicMock
+    ) -> None:
+        mock_web_client.chat_update = AsyncMock(
+            return_value={"ok": False, "error": "message_not_found"}
+        )
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            with pytest.raises(SlackApiError) as exc_info:
+                await client.edit_message("C123", "1234.5678", "updated")
+        assert exc_info.value.error == "message_not_found"
+
+    @pytest.mark.asyncio
+    async def test_sdk_error_carries_error_code(
+        self, mock_web_client: MagicMock
+    ) -> None:
+        response = MagicMock(spec=SlackResponse)
+        response.get.side_effect = {"ok": False, "error": "message_not_found"}.get
+        mock_web_client.chat_update = AsyncMock(
+            side_effect=SdkApiError("The request failed", response)
+        )
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            with pytest.raises(SlackApiError) as exc_info:
+                await client.edit_message("C123", "1234.5678", "updated")
+        assert exc_info.value.error == "message_not_found"
+
+    @pytest.mark.asyncio
+    async def test_other_exception_has_no_error_code(
+        self, mock_web_client: MagicMock
+    ) -> None:
+        mock_web_client.chat_update = AsyncMock(side_effect=OSError("network down"))
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            with pytest.raises(SlackApiError) as exc_info:
+                await client.edit_message("C123", "1234.5678", "updated")
+        assert exc_info.value.error is None
+
+    @pytest.mark.asyncio
+    async def test_pin_message_success(self, mock_web_client: MagicMock) -> None:
+        mock_web_client.pins_add = AsyncMock(return_value={"ok": True})
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            await client.pin_message("C123", "1234.5678")
+        mock_web_client.pins_add.assert_awaited_once_with(
+            channel="C123", timestamp="1234.5678"
+        )
+
+    @pytest.mark.asyncio
+    async def test_pin_message_already_pinned(self, mock_web_client: MagicMock) -> None:
+        mock_web_client.pins_add = AsyncMock(
+            return_value={"ok": False, "error": "already_pinned"}
+        )
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            await client.pin_message("C123", "1234.5678")
+
+    @pytest.mark.asyncio
+    async def test_pin_message_other_error(self, mock_web_client: MagicMock) -> None:
+        mock_web_client.pins_add = AsyncMock(
+            return_value={"ok": False, "error": "missing_scope"}
+        )
+        client = SlackClient(access_token="xoxb-test")
+        async with client:
+            with pytest.raises(SlackApiError, match="missing_scope"):
+                await client.pin_message("C123", "1234.5678")
 
     @pytest.mark.asyncio
     async def test_start_logs_degraded_mode_warning(

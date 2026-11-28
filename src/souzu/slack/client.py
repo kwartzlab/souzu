@@ -3,9 +3,19 @@
 import logging
 from typing import Any
 
+from slack_sdk.errors import SlackApiError as SdkApiError
+
 
 class SlackApiError(Exception):
-    """Raised when a Slack API call fails."""
+    """Raised when a Slack API call fails.
+
+    ``error`` is Slack's error code (such as ``message_not_found``), or None if
+    the call failed before Slack replied.
+    """
+
+    def __init__(self, message: str, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
 
 
 class SlackClient:
@@ -101,11 +111,16 @@ class SlackClient:
         try:
             api_method = getattr(self._web_client, method)
             response = await api_method(**params)
+        except SdkApiError as e:
+            raise SlackApiError(
+                f"Failed to {error_context}: {e}", e.response.get("error")
+            ) from e
         except Exception as e:
             raise SlackApiError(f"Failed to {error_context}: {e}") from e
         if not response.get("ok"):
+            error = response.get("error")
             raise SlackApiError(
-                f"Failed to {error_context}: {response.get('error', 'Unknown error')}"
+                f"Failed to {error_context}: {error or 'Unknown error'}", error
             )
         return response
 
@@ -193,3 +208,13 @@ class SlackClient:
         if blocks is not None:
             params["blocks"] = blocks
         await self._api_call("chat_update", channel, "edit message", params)
+
+    async def pin_message(self, channel: str | None, message_ts: str) -> None:
+        """Pin a message to its channel. A message that is already pinned is OK."""
+        try:
+            await self._api_call(
+                "pins_add", channel, "pin message", {"timestamp": message_ts}
+            )
+        except SlackApiError as e:
+            if e.error != "already_pinned":
+                raise

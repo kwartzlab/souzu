@@ -9,6 +9,16 @@ from pytest_mock import MockerFixture
 from souzu.bambu.discovery import BambuDevice
 from souzu.commands.monitor import monitor, notify_startup
 from souzu.slack.client import SlackClient
+from souzu.status_board import StatusBoard
+
+
+@pytest.fixture(autouse=True)
+def mock_status_board(mocker: MockerFixture) -> Mock:
+    """Replace the status board, which would otherwise start a real task."""
+    board = Mock(spec=StatusBoard)
+    board.stop = AsyncMock()
+    mocker.patch("souzu.commands.monitor.StatusBoard", return_value=board)
+    return board
 
 
 def create_mock_device(
@@ -378,7 +388,7 @@ async def test_monitor_calls_notify_startup(mocker: MockerFixture) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("under_systemd", [True, False])
 async def test_monitor_registers_config_handlers(
-    mocker: MockerFixture, under_systemd: bool
+    mocker: MockerFixture, under_systemd: bool, mock_status_board: Mock
 ) -> None:
     """Config updates restart the process only when systemd will start it again."""
     mock_slack_instance = AsyncMock(spec=SlackClient)
@@ -401,4 +411,29 @@ async def test_monitor_registers_config_handlers(
     await monitor()
 
     expected = mock_event.return_value.set if under_systemd else None
-    mock_register.assert_called_once_with(mock_slack_instance, expected)
+    mock_register.assert_called_once_with(
+        mock_slack_instance,
+        expected,
+        render_status=mock_status_board.render,
+    )
+
+
+@pytest.mark.asyncio
+async def test_monitor_starts_and_stops_status_board(
+    mocker: MockerFixture, mock_status_board: Mock
+) -> None:
+    """The board starts with the monitor and is marked offline when it stops."""
+    mock_slack_instance = AsyncMock(spec=SlackClient)
+    mock_slack_instance.app = None
+    mock_slack_instance.__aenter__.return_value = mock_slack_instance
+    mocker.patch("souzu.commands.monitor.SlackClient", return_value=mock_slack_instance)
+    mocker.patch("souzu.commands.monitor.notify_startup")
+    mocker.patch("souzu.commands.monitor.get_running_loop")
+    mocker.patch("souzu.commands.monitor.Event")
+    mocker.patch("souzu.commands.monitor.wait", side_effect=CancelledError())
+    mocker.patch("souzu.commands.monitor.create_task")
+
+    await monitor()
+
+    mock_status_board.start.assert_called_once_with()
+    mock_status_board.stop.assert_awaited_once_with()

@@ -26,6 +26,7 @@ from souzu.logs import log_reports
 from souzu.slack.client import SlackClient
 from souzu.slack.config_handlers import register_config_handlers
 from souzu.slack.handlers import register_admin_check_handler, register_job_handlers
+from souzu.status_board import StatusBoard
 
 
 def _build_startup_blocks(text: str) -> list[dict[str, object]]:
@@ -64,7 +65,9 @@ async def notify_startup(slack: SlackClient) -> str | None:
         return None
 
 
-async def inner_loop(slack: SlackClient, job_registry: JobRegistry) -> None:
+async def inner_loop(
+    slack: SlackClient, job_registry: JobRegistry, status_board: StatusBoard
+) -> None:
     queue = Queue[BambuDevice]()
     async with TaskGroup() as tg, AsyncExitStack() as stack:
         tg.create_task(discover_bambu_devices(queue, max_time=timedelta(minutes=1)))
@@ -77,7 +80,9 @@ async def inner_loop(slack: SlackClient, job_registry: JobRegistry) -> None:
                 )
                 tg.create_task(log_reports(device, connection))
                 tg.create_task(
-                    monitor_printer_status(device, connection, slack, job_registry)
+                    monitor_printer_status(
+                        device, connection, slack, job_registry, status_board
+                    )
                 )
             except Exception:
                 logging.exception(
@@ -95,6 +100,7 @@ async def monitor() -> None:
     ) as slack:
         loop = get_running_loop()
         exit_event = Event()
+        status_board = StatusBoard(slack)
 
         if slack.app:
             register_job_handlers(slack, job_registry)
@@ -102,7 +108,11 @@ async def monitor() -> None:
             # systemd sets INVOCATION_ID, and the unit has Restart=always, so a
             # clean exit is sufficient to restart with the new config.
             under_systemd = "INVOCATION_ID" in os.environ
-            register_config_handlers(slack, exit_event.set if under_systemd else None)
+            register_config_handlers(
+                slack,
+                exit_event.set if under_systemd else None,
+                render_status=status_board.render,
+            )
 
         await notify_startup(slack)
 
@@ -112,8 +122,9 @@ async def monitor() -> None:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, exit_handler, sig, None)
 
+        status_board.start()
         tasks: list[Task[object]] = [
-            create_task(inner_loop(slack, job_registry)),
+            create_task(inner_loop(slack, job_registry, status_board)),
             create_task(exit_event.wait()),
         ]
 
@@ -127,3 +138,4 @@ async def monitor() -> None:
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
+            await status_board.stop()

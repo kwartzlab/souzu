@@ -31,7 +31,8 @@ _MAX_INPUT_LENGTH = 3000
 _MAX_ERROR_LENGTH = 150
 
 _USAGE = (
-    f"Usage:\n• `{COMMAND} config` — show the current config, with secrets redacted\n"
+    f"Usage:\n• `{COMMAND} status` — show which printers are available\n"
+    f"• `{COMMAND} config` — show the current config, with secrets redacted\n"
     f"• `{COMMAND} config edit` — edit the config"
 )
 _ADMIN_ONLY = "Sorry, this is admin-only."
@@ -85,11 +86,16 @@ def register_config_handlers(
     slack: "SlackClient",
     request_restart: Callable[[], None] | None,
     config_file: Path = CONFIG_FILE,
+    *,
+    render_status: Callable[[], tuple[str, list[dict[str, Any]]]] | None = None,
 ) -> None:
     """Register the /souzu slash command and the config edit modal.
 
     ``request_restart`` is called after a successful update. Pass None when
     nothing will restart the process; the admin is then told to restart it.
+
+    ``render_status`` gives the fallback text and blocks for ``/souzu status``,
+    which all users can run. A bare ``/souzu`` also shows the status.
 
     Does nothing if socket mode is not available (slack.app is None).
     """
@@ -109,6 +115,11 @@ def register_config_handlers(
         await ack()
 
         args: list[str] = command.get("text", "").split()
+        if render_status is not None and args in ([], ["status"]):
+            text, blocks = render_status()
+            await respond(text=text, blocks=blocks)
+            return
+
         if not args or args[0] != "config" or args[1:] not in ([], ["show"], ["edit"]):
             await respond(_USAGE)
             return
