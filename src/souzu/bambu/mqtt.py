@@ -152,9 +152,9 @@ class _Cache:
     last_full_update: datetime | None = None
 
 
-def _custom_list_merge[_T](
-    config: Merger, path: list[str], base: _T, nxt: _T
-) -> _T | object:
+def _custom_list_merge[T](
+    config: Merger, path: list[str], base: T, nxt: T
+) -> T | object:
     if path == ["print", "lights_report"]:
         base_list = cast(list[dict[str, Any]], base)
         items = {item["node"]: item for item in base_list}
@@ -417,9 +417,9 @@ class BambuMqttConnection(AbstractAsyncContextManager):
                 logging.info(f"Saved cache file {cache_file}")
 
 
-async def _consume_queue[_T](
-    queue: Queue[_T],
-) -> AsyncIterator[_T]:
+async def _consume_queue[T](
+    queue: Queue[T],
+) -> AsyncIterator[T]:
     while True:
         yield await queue.get()
         queue.task_done()

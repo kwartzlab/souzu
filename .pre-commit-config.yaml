@@ -3,7 +3,7 @@ default_install_hook_types: [pre-commit, post-checkout]
 default_stages: [pre-commit, pre-push, manual]
 repos:
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.9.21
+    rev: 0.13.10
     hooks:
       - id: uv-lock
         require_serial: true
@@ -29,7 +29,7 @@ repos:
         require_serial: true
         fail_fast: true
   - repo: https://github.com/wlritchi/pre-commit-via-uv
-    rev: 1.0.0
+    rev: 1.1.0
     hooks:
       - id: mypy-all-files
       - id: pyright-all-files

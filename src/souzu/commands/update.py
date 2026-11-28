@@ -213,8 +213,6 @@ def update(restart: bool = False) -> None:
     if old_version != new_version:
         print(f"Updated from {old_version} to {new_version}")  # noqa: T201
         if restart:
-            subprocess.run(  # noqa: S603
-                ['/usr/bin/systemctl', '--user', 'restart', 'souzu.service']
-            )
+            subprocess.run(['/usr/bin/systemctl', '--user', 'restart', 'souzu.service'])
     else:
         print(f"Already up to date: {old_version}")  # noqa: T201
