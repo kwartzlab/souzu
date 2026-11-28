@@ -209,7 +209,7 @@ def _format_eta(eta: datetime) -> str:
         return _format_time(_round_up(eta, _HALF_HOUR))
     else:
         rounded_eta = _round_up(eta, _ONE_HOUR)
-        if rounded_eta.date != datetime.now(tz=CONFIG.timezone).date:
+        if rounded_eta.date() != datetime.now(tz=CONFIG.timezone).date():
             return _format_date_time(rounded_eta)
         else:
             return _format_time(rounded_eta)

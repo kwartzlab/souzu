@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from concurrent.futures import CancelledError
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
+from zoneinfo import ZoneInfo
 
 import pytest
 import pytz
@@ -161,6 +162,18 @@ def test_format_eta_basics(mocker: MockerFixture) -> None:
 
     result = _format_eta(eta)
     assert isinstance(result, str)
+
+
+def test_format_eta_same_day_long_print(mocker: MockerFixture) -> None:
+    """A print over eight hours that ends today shows only the time."""
+    tz = ZoneInfo("America/Toronto")
+    mocker.patch("souzu.job_tracking.CONFIG").timezone = tz
+    mock_datetime = mocker.patch("souzu.job_tracking.datetime")
+    mock_datetime.now.return_value = datetime(2023, 1, 2, 8, 0, tzinfo=tz)
+
+    eta = datetime(2023, 1, 2, 17, 10, tzinfo=tz)
+
+    assert _format_eta(eta) == "6:00 PM"
 
 
 def test_format_eta_different_day(mocker: MockerFixture) -> None:
