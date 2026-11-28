@@ -784,6 +784,7 @@ async def monitor_printer_status(
         state.connection = connection
         if status_board is not None:
             status_board.register(device, state)
+            connection.add_connection_listener(status_board.changed)
         _restore_light(lights, device, state)
 
         try:

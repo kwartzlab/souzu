@@ -4,7 +4,7 @@ import json
 import logging
 import ssl
 from asyncio import Queue, QueueFull, Task, TaskGroup, sleep
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import (
     AbstractAsyncContextManager,
     AsyncExitStack,
@@ -34,6 +34,11 @@ from souzu.config import CONFIG
 _CACHE_DIR = AsyncPath(xdg_cache_home() / "souzu")
 
 MQTT_ERROR_RECONNECT_DELAY = 30
+
+# The broker runs on the printer, so a keepalive ping that gets no answer means
+# that the printer is off or not on the network. A short keepalive makes the
+# status board show an offline printer quickly.
+MQTT_KEEPALIVE_SECONDS = 30
 
 
 def _round_int(value: float | None) -> int | None:
@@ -233,6 +238,21 @@ class BambuMqttConnection(AbstractAsyncContextManager):
         self._cache = _Cache()
 
         self._queues = list[Queue[BambuStatusReport]]()
+        self._connection_listeners = list[Callable[[], None]]()
+
+    @property
+    def connected(self) -> bool:
+        """Whether the MQTT connection to the printer is open now."""
+        return self._client is not None
+
+    def add_connection_listener(self, listener: Callable[[], None]) -> None:
+        """Call ``listener`` each time the connection opens or closes."""
+        self._connection_listeners.append(listener)
+
+    def _set_client(self, client: Client | None) -> None:
+        self._client = client
+        for listener in self._connection_listeners:
+            listener()
 
     @override
     async def __aenter__(self) -> Self:
@@ -294,13 +314,20 @@ class BambuMqttConnection(AbstractAsyncContextManager):
                 username="bblp",
                 password=self.access_code,
                 tls_context=tls_context,
+                keepalive=MQTT_KEEPALIVE_SECONDS,
             )
 
             try:
                 async with client:
                     try:
-                        self._client = client
+                        self._set_client(client)
                         await client.subscribe(f"device/{self.device.device_id}/report")
+                        # Some models send only changed fields, so the cache can
+                        # be out of date after a disconnect. Ask for a full report.
+                        await self.send_command(
+                            "pushing",
+                            {"command": "pushall", "version": 1, "push_target": 1},
+                        )
                         async for message in client.messages:
                             wrapper = self._parse_payload(message.payload)
                             if wrapper is not None:
@@ -317,7 +344,7 @@ class BambuMqttConnection(AbstractAsyncContextManager):
                                             "Dropping message due to full queue"
                                         )
                     finally:
-                        self._client = None
+                        self._set_client(None)
             except MqttError as e:
                 logging.exception(f"MQTT error: {e}")
                 await sleep(MQTT_ERROR_RECONNECT_DELAY)

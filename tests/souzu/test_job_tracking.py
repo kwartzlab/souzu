@@ -697,6 +697,9 @@ async def test_monitor_printer_status_updates_status_board(
     assert registered_device == device
     assert isinstance(registered_state, PrinterState)
     assert status_board.changed.call_count == 2
+    mock_connection.add_connection_listener.assert_called_once_with(
+        status_board.changed
+    )
 
 
 @pytest.mark.asyncio

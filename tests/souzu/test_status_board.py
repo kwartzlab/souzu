@@ -5,7 +5,7 @@ import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
@@ -14,6 +14,7 @@ from anyio import Path as AsyncPath
 from pytest_mock import MockerFixture
 
 from souzu.bambu.discovery import BambuDevice
+from souzu.bambu.mqtt import BambuMqttConnection
 from souzu.job_tracking import JobState, PrinterState, PrintJob, round_eta
 from souzu.slack.client import SlackApiError, SlackClient
 from souzu.status_board import StatusBoard
@@ -32,6 +33,12 @@ def _device(name: str) -> BambuDevice:
 
 def _job(eta: datetime | None = None, state: JobState = JobState.RUNNING) -> PrintJob:
     return PrintJob(duration=timedelta(hours=1), eta=eta, state=state)
+
+
+def _state(job: PrintJob | None = None, *, connected: bool = True) -> PrinterState:
+    connection = MagicMock(spec=BambuMqttConnection)
+    connection.connected = connected
+    return PrinterState(job, connection=connection)
 
 
 def _in(delta: timedelta) -> datetime:
@@ -96,9 +103,9 @@ class TestRender:
 
     def test_mixed_states(self, board: StatusBoard) -> None:
         eta = _in(timedelta(hours=2))
-        board.register(_device("Charlie"), PrinterState(_job(state=JobState.PAUSED)))
-        board.register(_device("alpha"), PrinterState())
-        board.register(_device("Bravo"), PrinterState(_job(eta)))
+        board.register(_device("Charlie"), _state(_job(state=JobState.PAUSED)))
+        board.register(_device("alpha"), _state())
+        board.register(_device("Bravo"), _state(_job(eta)))
 
         text, blocks = board.render()
 
@@ -113,15 +120,15 @@ class TestRender:
         assert updated.startswith("Updated <!date^")
 
     def test_one_printer(self, board: StatusBoard) -> None:
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         text, _ = board.render()
         assert text == "Printer status: 1 of 1 printer available"
 
     def test_all_busy_names_earliest_eta(self, board: StatusBoard) -> None:
         soon = _in(timedelta(minutes=40))
         later = _in(timedelta(hours=3))
-        board.register(_device("Alpha"), PrinterState(_job(later)))
-        board.register(_device("Bravo"), PrinterState(_job(soon)))
+        board.register(_device("Alpha"), _state(_job(later)))
+        board.register(_device("Bravo"), _state(_job(soon)))
 
         text, blocks = board.render()
 
@@ -132,8 +139,8 @@ class TestRender:
         assert _token(later) not in summary
 
     def test_all_busy_without_eta(self, board: StatusBoard) -> None:
-        board.register(_device("Alpha"), PrinterState(_job(state=JobState.PAUSED)))
-        board.register(_device("Bravo"), PrinterState(_job(eta=None)))
+        board.register(_device("Alpha"), _state(_job(state=JobState.PAUSED)))
+        board.register(_device("Bravo"), _state(_job(eta=None)))
 
         _, blocks = board.render()
 
@@ -143,19 +150,61 @@ class TestRender:
 
     def test_far_eta_shows_day(self, board: StatusBoard) -> None:
         eta = _in(timedelta(hours=10))
-        board.register(_device("Alpha"), PrinterState(_job(eta)))
+        board.register(_device("Alpha"), _state(_job(eta)))
 
         _, blocks = board.render()
 
         assert f"{_token(eta)}{{date_short_pretty}} at {{time}}|" in _texts(blocks)[1]
 
     def test_escapes_names(self, board: StatusBoard) -> None:
-        board.register(_device("<A&B>"), PrinterState())
+        board.register(_device("<A&B>"), _state())
         _, blocks = board.render()
         assert "*&lt;A&amp;B&gt;*" in _texts(blocks)[1]
 
+    def test_offline_printer_is_not_available(self, board: StatusBoard) -> None:
+        board.register(_device("Alpha"), _state())
+        board.register(_device("Bravo"), _state(connected=False))
+
+        text, blocks = board.render()
+
+        assert text == "Printer status: 1 of 2 printers available"
+        assert _texts(blocks)[1].split("\n")[1] == ":electric_plug: *Bravo*: offline"
+
+    def test_offline_overrides_job(self, board: StatusBoard) -> None:
+        board.register(
+            _device("Alpha"), _state(_job(_in(timedelta(hours=1))), connected=False)
+        )
+        _, blocks = board.render()
+        assert _texts(blocks)[1] == ":electric_plug: *Alpha*: offline"
+
+    def test_no_connection_is_offline(self, board: StatusBoard) -> None:
+        board.register(_device("Alpha"), PrinterState())
+        _, blocks = board.render()
+        assert _texts(blocks)[1] == ":electric_plug: *Alpha*: offline"
+
+    def test_all_offline(self, board: StatusBoard) -> None:
+        board.register(_device("Alpha"), _state(connected=False))
+        board.register(_device("Bravo"), _state(connected=False))
+
+        text, blocks = board.render()
+
+        assert text == "Printer status: All printers offline"
+        assert _texts(blocks)[0] == ":red_circle: *All printers offline.*"
+
+    def test_busy_and_offline_names_eta(self, board: StatusBoard) -> None:
+        eta = _in(timedelta(minutes=40))
+        board.register(_device("Alpha"), _state(_job(eta)))
+        board.register(_device("Bravo"), _state(connected=False))
+
+        text, blocks = board.render()
+
+        assert text == "Printer status: No printers available"
+        summary = _texts(blocks)[0]
+        assert summary.startswith(":red_circle: *No printers available.* Next one ")
+        assert _token(eta) in summary
+
     def test_reads_state_when_rendering(self, board: StatusBoard) -> None:
-        state = PrinterState()
+        state = _state()
         board.register(_device("Alpha"), state)
         state.current_job = _job(state=JobState.PAUSED)
         _, blocks = board.render()
@@ -168,7 +217,7 @@ class TestLifecycle:
         self, board: StatusBoard, slack: MagicMock, state_file: AsyncPath
     ) -> None:
         board.start()
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await _wait_for(lambda: slack.pin_message.await_count > 0)
         await board.stop()
 
@@ -188,7 +237,7 @@ class TestLifecycle:
         await state_file.write_text(json.dumps({"channel": "C_PRINT", "ts": "9.9"}))
 
         board.start()
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await _wait_for(lambda: slack.edit_message.await_count > 0)
         await board.stop()
 
@@ -204,7 +253,7 @@ class TestLifecycle:
         board = StatusBoard(slack, state_file, debounce_seconds=0.1)
         board.start()
         for name in ("Alpha", "Bravo", "Charlie"):
-            board.register(_device(name), PrinterState())
+            board.register(_device(name), _state())
         await _wait_for(lambda: slack.pin_message.await_count > 0)
         await asyncio.sleep(0.2)
         await board.stop()
@@ -219,7 +268,7 @@ class TestLifecycle:
         slack.post_to_channel.side_effect = [SlackApiError("ratelimited"), "111.222"]
 
         board.start()
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await _wait_for(lambda: slack.pin_message.await_count > 0)
         await board.stop()
 
@@ -230,7 +279,7 @@ class TestLifecycle:
         self, board: StatusBoard, slack: MagicMock
     ) -> None:
         board.start()
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await _wait_for(lambda: slack.pin_message.await_count > 0)
         await board.stop()
 
@@ -255,7 +304,7 @@ class TestLifecycle:
         await state_file.write_text("not json")
 
         board.start()
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await _wait_for(lambda: slack.pin_message.await_count > 0)
         await board.stop()
 
@@ -267,7 +316,7 @@ class TestPublish:
     async def test_skips_unchanged_content(
         self, board: StatusBoard, slack: MagicMock
     ) -> None:
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await board._publish()
         await board._publish()
 
@@ -278,7 +327,7 @@ class TestPublish:
     async def test_edits_changed_content(
         self, board: StatusBoard, slack: MagicMock
     ) -> None:
-        state = PrinterState()
+        state = _state()
         board.register(_device("Alpha"), state)
         await board._publish()
         state.current_job = _job(state=JobState.PAUSED)
@@ -290,13 +339,28 @@ class TestPublish:
         assert "paused" in _texts(kwargs["blocks"])[1]
 
     @pytest.mark.asyncio
+    async def test_edits_when_printer_disconnects(
+        self, board: StatusBoard, slack: MagicMock
+    ) -> None:
+        state = _state()
+        board.register(_device("Alpha"), state)
+        await board._publish()
+        connection = cast(MagicMock, state.connection)
+        connection.connected = False
+        await board._publish()
+
+        args, kwargs = slack.edit_message.call_args
+        assert args[2] == "Printer status: All printers offline"
+        assert "offline" in _texts(kwargs["blocks"])[1]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "error", ["message_not_found", "cant_update_message", "edit_window_closed"]
     )
     async def test_replaces_message_that_cannot_be_edited(
         self, board: StatusBoard, slack: MagicMock, error: str
     ) -> None:
-        state = PrinterState()
+        state = _state()
         board.register(_device("Alpha"), state)
         await board._publish()
         slack.edit_message.side_effect = SlackApiError("gone", error)
@@ -312,7 +376,7 @@ class TestPublish:
     async def test_transient_edit_error_does_not_post(
         self, board: StatusBoard, slack: MagicMock
     ) -> None:
-        state = PrinterState()
+        state = _state()
         board.register(_device("Alpha"), state)
         await board._publish()
         slack.edit_message.side_effect = SlackApiError("slow down", "ratelimited")
@@ -331,7 +395,7 @@ class TestPublish:
         self, board: StatusBoard, slack: MagicMock, state_file: AsyncPath
     ) -> None:
         slack.pin_message.side_effect = SlackApiError("no scope", "missing_scope")
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
 
         await board._publish()
 
@@ -341,7 +405,7 @@ class TestPublish:
     async def test_channel_change_posts_new_message(
         self, board: StatusBoard, slack: MagicMock, config: MagicMock
     ) -> None:
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
         await board._publish()
         config.slack.print_notification_channel = "C_OTHER"
 
@@ -355,7 +419,7 @@ class TestPublish:
         self, board: StatusBoard, slack: MagicMock, config: MagicMock
     ) -> None:
         config.slack.print_notification_channel = None
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
 
         await board._publish()
 
@@ -366,7 +430,7 @@ class TestPublish:
         self, board: StatusBoard, slack: MagicMock, state_file: AsyncPath
     ) -> None:
         slack.post_to_channel.return_value = None
-        board.register(_device("Alpha"), PrinterState())
+        board.register(_device("Alpha"), _state())
 
         await board._publish()
 

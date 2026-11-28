@@ -45,6 +45,8 @@ After each session working with this repository, update this file with any impor
 - `monitor_printer_status` calls `StatusBoard.register` once and `changed()` after each report that causes a transition; reports that match no transition `continue` before that call
 - ETAs use Slack `<!date^…>` tokens so the text does not go stale between edits. Do not add user mentions to the board: an edit that adds a mention can notify the user
 - A new message replaces the board only for edit errors in `_REPLACE_ON_ERRORS`; `SlackApiError.error` holds Slack's error code
+- A printer shows as offline while its `BambuMqttConnection.connected` is false. The broker runs on the printer, so the MQTT keepalive ping detects a printer that lost power. Idle printers do not send reports on a fixed interval, so report age is not a reliable heartbeat. The connection calls its listeners (the board's `changed`) when it opens or closes
+- On each connect, the connection sends `pushall` to get a full report, because some models send only changed fields
 - `/souzu status` (and bare `/souzu`) is in the same command handler as `/souzu config`, because Bolt runs only one listener for a command
 
 ## Status Lights

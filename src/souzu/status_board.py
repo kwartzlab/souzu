@@ -110,11 +110,15 @@ class StatusBoard:
 
         lines: list[str] = []
         available = 0
+        offline = 0
         etas: list[datetime] = []
         for device, state in printers:
             name = f"*{_escape(device.device_name)}*"
             job = state.current_job
-            if job is None:
+            if state.connection is None or not state.connection.connected:
+                offline += 1
+                lines.append(f":electric_plug: {name}: offline")
+            elif job is None:
                 available += 1
                 lines.append(f":white_check_mark: {name}: available")
             elif job.state == JobState.PAUSED:
@@ -133,14 +137,16 @@ class StatusBoard:
             plural = "" if total == 1 else "s"
             text = f"{available} of {total} printer{plural} available"
             summary = f":large_green_circle: *{text}*"
-        elif etas:
-            text = "All printers busy"
-            summary = (
-                f":red_circle: *{text}.* Next one done around {_slack_eta(min(etas))}"
-            )
         else:
-            text = "All printers busy"
+            if offline == total:
+                text = "All printers offline"
+            elif offline:
+                text = "No printers available"
+            else:
+                text = "All printers busy"
             summary = f":red_circle: *{text}.*"
+            if etas:
+                summary += f" Next one done around {_slack_eta(min(etas))}"
         return f"Printer status: {text}", [
             _section(summary),
             _section("\n".join(lines)),

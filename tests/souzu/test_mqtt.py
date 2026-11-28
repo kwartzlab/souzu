@@ -11,6 +11,7 @@ from anyio import Path as AsyncPath
 
 from souzu.bambu.discovery import BambuDevice
 from souzu.bambu.mqtt import (
+    MQTT_KEEPALIVE_SECONDS,
     SERIALIZER,
     BambuMqttConnection,
     BambuStatusReport,
@@ -216,6 +217,11 @@ async def test_consume_messages(
     mock_wrapper.print = BambuStatusReport(bed_temper=60, nozzle_temper=200)
     connection._parse_payload = MagicMock(return_value=mock_wrapper)
 
+    connected_events: list[bool] = []
+    connection.add_connection_listener(
+        lambda: connected_events.append(connection.connected)
+    )
+
     # Create a mock stack to work with _with_cache
     connection._stack = AsyncMock()
     connection._stack.__aenter__ = AsyncMock()
@@ -240,6 +246,16 @@ async def test_consume_messages(
         )
         connection._parse_payload.assert_called_with(mock_message.payload)
         mock_queue.put_nowait.assert_called_with(mock_wrapper.print)
+
+        assert connected_events == [True, False]
+        assert not connection.connected
+        assert (
+            mock_client_factory.call_args_list[0].kwargs["keepalive"]
+            == MQTT_KEEPALIVE_SECONDS
+        )
+        topic, payload = mock_client.publish.call_args.args
+        assert topic == f"device/{mock_device.device_id}/request"
+        assert json.loads(payload)["pushing"]["command"] == "pushall"
 
 
 @pytest.mark.asyncio
