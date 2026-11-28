@@ -14,7 +14,6 @@ from asyncio import (
     wait,
 )
 from contextlib import AsyncExitStack
-from datetime import timedelta
 from importlib.metadata import PackageNotFoundError, version
 from types import FrameType
 
@@ -74,7 +73,9 @@ async def inner_loop(
 ) -> None:
     queue = Queue[BambuDevice]()
     async with TaskGroup() as tg, AsyncExitStack() as stack:
-        tg.create_task(discover_bambu_devices(queue, max_time=timedelta(minutes=1)))
+        # Discovery does not stop, so that a printer that is off at startup is
+        # found when it comes online. Discovery only receives packets.
+        tg.create_task(discover_bambu_devices(queue))
         tg.create_task(lights.run())
         while True:
             device = await queue.get()

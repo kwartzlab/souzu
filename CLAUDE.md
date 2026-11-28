@@ -40,6 +40,9 @@ After each session working with this repository, update this file with any impor
 - Bolt view submissions must `ack()` within 3 seconds; validation errors go back through `ack(response_action="errors", ...)`
 - Test harnesses capture `app.command` / `app.view` / `app.action` decorators into a dict and call the handlers directly
 
+## Printer Discovery
+- `discover_bambu_devices` listens for the printers' SSDP broadcasts on UDP port 2021 for as long as souzu runs, and accepts each printer once (`found_ids`). It only receives packets, so it does not add network traffic
+
 ## Status Board
 - `src/souzu/status_board.py` keeps one pinned message in the print notification channel, edited with `chat.update` (edits do not notify). Its channel and `ts` persist in `$XDG_STATE_HOME/souzu/status_board.json`
 - `monitor_printer_status` calls `StatusBoard.register` once and `changed()` after each report that causes a transition; reports that match no transition `continue` before that call
