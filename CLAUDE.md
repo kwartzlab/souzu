@@ -52,6 +52,11 @@ After each session working with this repository, update this file with any impor
 - On each connect, the connection sends `pushall` to get a full report, because some models send only changed fields
 - `/souzu status` (and bare `/souzu`) is in the same command handler as `/souzu config`, because Bolt runs only one listener for a command
 
+## Print ETAs
+- `PrintJob.eta` is the posted finish time: the printer estimate plus `max(7%, 5 min)`, rounded up to `eta_unit` (5 min, 30 min, or 1 hour, by distance). `job.duration` stays the printer's own estimate, because thread adoption compares durations
+- From layer 1, each running report goes to `_job_progressed`. It edits the top-level message (silently) and the board only when the new estimate stays outside the posted window, `(eta - eta_unit, eta]` with 2 min of tolerance, for 2 minutes, or when a smaller unit changes the rounded ETA
+- Before layer 1 the printer holds its estimate during heating and calibration, so souzu does not estimate again then. The fudge already covers the extra startup time in almost all prints
+
 ## Status Lights
 - `src/souzu/status_light.py` publishes to a Kwartz3dPStatus controller (its own MQTT broker, no auth). The firmware project accepts no LLM-written contributions, so only read it
 - The controller keeps no state across reboots, so `StatusLights` sends all states again every minute and after each reconnect. Send `print_status` before `claim_status`: a terminal status clears the claim

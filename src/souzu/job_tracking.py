@@ -7,7 +7,7 @@ from math import ceil
 from typing import TYPE_CHECKING, Any
 
 from anyio import Path as AsyncPath
-from attrs import define
+from attrs import define, frozen
 from cattrs import Converter
 from cattrs.gen import make_dict_unstructure_fn
 from cattrs.gen import override as cattrs_override
@@ -30,6 +30,20 @@ _HALF_HOUR = timedelta(minutes=30)
 _FIFTY_FIVE_MINUTES = timedelta(minutes=55)
 _ONE_HOUR = timedelta(hours=1)
 _EIGHT_HOURS = timedelta(hours=8)
+
+# Printer estimates are slightly optimistic, and the printer reports FINISH
+# about a minute after the estimate reaches zero. This fudge covers both in
+# most prints.
+_ETA_FUDGE_RATIO = 0.07
+_ETA_MIN_FUDGE = timedelta(minutes=5)
+
+# A posted ETA is edited only when a new estimate is this far outside the
+# rounding window of the posted ETA, so that an estimate near a window
+# boundary does not cause repeated edits.
+_ETA_EDIT_TOLERANCE = timedelta(minutes=2)
+# A new estimate must stay outside the window for this long before an edit,
+# because the printer's estimate can jump for a short time.
+_ETA_EDIT_DEBOUNCE = timedelta(minutes=2)
 
 _ADOPTION_TIME_WINDOW = timedelta(minutes=10)
 _ADOPTION_DURATION_TOLERANCE = 0.10
@@ -77,13 +91,18 @@ class JobAction(Enum):
 @define
 class PrintJob:
     duration: timedelta
+    # The posted finish time, fudged and rounded up to a multiple of eta_unit
     eta: datetime | None = None
+    eta_unit: timedelta | None = None
+    # When a new estimate first moved outside the window of the posted ETA
+    eta_pending_since: datetime | None = None
     state: JobState = JobState.RUNNING
     slack_channel: str | None = None
     slack_thread_ts: str | None = None
     start_message: str | None = None
     owner: str | None = None
     actions_ts: str | None = None
+    resumed: bool = False
 
 
 def available_actions(job: PrintJob | None) -> list[JobAction]:
@@ -158,7 +177,7 @@ def _format_duration(duration: timedelta) -> str:
     """
     Format a timedelta object as a human-readable string like "1 minute" or "2 hours".
 
-    Add a fudge factor to account for estimation error.
+    Round up by more for longer durations, because they are less accurate.
     """
     if duration < _ONE_MINUTE:
         return "1 minute"
@@ -196,25 +215,65 @@ def _format_date_time(time: datetime) -> str:
     return time.strftime(_DATE_TIME_FORMAT).lstrip('0')
 
 
-def round_eta(eta: datetime) -> tuple[datetime, bool]:
+def _fudge(remaining: timedelta) -> timedelta:
+    """Add a margin to the printer's estimate of the remaining print time."""
+    return remaining + max(remaining * _ETA_FUDGE_RATIO, _ETA_MIN_FUDGE)
+
+
+def _eta_unit(duration: timedelta) -> timedelta:
     """
-    Round the finish time of a print job up. Round by more when the finish is
-    further away, because the estimate is less accurate then.
-
-    Also return True if the finish is far enough away that the caller should
-    show the date.
+    Return the unit to round a finish time up to. The unit is larger when the
+    finish is further away, because the estimate is less accurate then.
     """
-
-    duration = eta - datetime.now(tz=CONFIG.timezone)
-
-    if duration < _ONE_MINUTE:
-        return _round_up(eta, _ONE_MINUTE), False
-    elif duration < _FIFTY_FIVE_MINUTES:
-        return _round_up(eta, _FIVE_MINUTES), False
+    if duration < _FIFTY_FIVE_MINUTES:
+        return _FIVE_MINUTES
     elif duration < _EIGHT_HOURS:
-        return _round_up(eta, _HALF_HOUR), False
+        return _HALF_HOUR
     else:
-        return _round_up(eta, _ONE_HOUR), True
+        return _ONE_HOUR
+
+
+@frozen
+class _Estimate:
+    fudged: datetime
+    unit: timedelta
+    rounded: datetime
+
+
+def _estimate_eta(remaining: timedelta, now: datetime) -> _Estimate:
+    """Fudge the printer's estimate of the remaining time, and round it for display."""
+    fudged = now + _fudge(remaining)
+    unit = _eta_unit(fudged - now)
+    return _Estimate(fudged, unit, _round_up(fudged, unit))
+
+
+def _eta_needs_edit(job: PrintJob, estimate: _Estimate) -> bool:
+    """
+    Return True if the posted ETA of the job no longer agrees with a new estimate.
+
+    The posted ETA covers the window of one rounding unit before it. The ETA
+    needs an edit when the new estimate is outside that window by more than
+    the tolerance, or when the finish is now close enough to round to a
+    smaller unit and that changes the posted ETA.
+    """
+    if job.eta is None or job.eta_unit is None:
+        return True
+    if estimate.fudged > job.eta + _ETA_EDIT_TOLERANCE:
+        return True
+    if estimate.fudged < job.eta - job.eta_unit - _ETA_EDIT_TOLERANCE:
+        return True
+    return estimate.unit < job.eta_unit and estimate.rounded != job.eta
+
+
+def _post_eta(job: PrintJob, estimate: _Estimate) -> None:
+    job.eta = estimate.rounded
+    job.eta_unit = estimate.unit
+    job.eta_pending_since = None
+
+
+def is_far(eta: datetime) -> bool:
+    """Return True if the finish is far enough away to show its date."""
+    return eta - datetime.now(tz=CONFIG.timezone) >= _EIGHT_HOURS
 
 
 def _format_eta(eta: datetime) -> str:
@@ -222,11 +281,10 @@ def _format_eta(eta: datetime) -> str:
     Return a human-readable string representing the finish time of the print job.
     """
 
-    rounded_eta, far = round_eta(eta)
-    if far and rounded_eta.date() != datetime.now(tz=CONFIG.timezone).date():
-        return _format_date_time(rounded_eta)
+    if is_far(eta) and eta.date() != datetime.now(tz=CONFIG.timezone).date():
+        return _format_date_time(eta)
     else:
-        return _format_time(rounded_eta)
+        return _format_time(eta)
 
 
 def _should_adopt(
@@ -516,7 +574,7 @@ async def _adopt_thread(
     eta_str = _format_eta(job.eta) if job.eta is not None else "unknown"
     restart_text = (
         f":repeat: {device.device_name}: Print restarted, "
-        f"{_format_duration(job.duration)}, done around {eta_str}"
+        f"{_format_duration(_fudge(job.duration))}, done around {eta_str}"
     )
     try:
         await slack.post_to_thread(
@@ -539,6 +597,19 @@ async def _adopt_thread(
             logging.error(f"Failed to update actions message on adoption: {e}")
 
 
+def _start_message(device: BambuDevice, job: PrintJob) -> str:
+    assert job.eta is not None
+    return (
+        f"{device.device_name}: Print started, "
+        f"{_format_duration(_fudge(job.duration))}, "
+        f"done around {_format_eta(job.eta)}"
+    )
+
+
+def _resumed_message(eta: datetime) -> str:
+    return f"Resumed, done around {_format_eta(eta)}"
+
+
 async def _job_started(
     slack: SlackClient,
     report: BambuStatusReport,
@@ -549,18 +620,13 @@ async def _job_started(
     assert report.mc_remaining_time is not None
     duration = timedelta(minutes=report.mc_remaining_time)
     now = datetime.now(tz=CONFIG.timezone)
-    eta = now + duration
-    start_message = f"{device.device_name}: Print started, {_format_duration(duration)}, done around {_format_eta(eta)}"
 
     previous = state.previous_job
     state.previous_job = None  # Consumed regardless of adoption outcome
 
-    job = PrintJob(
-        duration=duration,
-        eta=eta,
-        state=JobState.RUNNING,
-        start_message=start_message,
-    )
+    job = PrintJob(duration=duration, state=JobState.RUNNING)
+    _post_eta(job, _estimate_eta(duration, now))
+    job.start_message = _start_message(device, job)
 
     if previous is not None and _should_adopt(previous, duration, now):
         job.slack_channel = previous.slack_channel
@@ -568,7 +634,7 @@ async def _job_started(
         job.actions_ts = previous.actions_ts
         await _adopt_thread(slack, previous, job, device)
     else:
-        claim_blocks = _build_status_blocks(f":progress_bar: {start_message}", None)
+        claim_blocks = _build_status_blocks(f":progress_bar: {job.start_message}", None)
         try:
             thread_ts = await slack.post_to_channel(
                 CONFIG.slack.print_notification_channel,
@@ -644,19 +710,68 @@ async def _job_resumed(
     device: BambuDevice,
 ) -> None:
     assert state.current_job is not None and report.mc_remaining_time is not None
+    job = state.current_job
     remaining_duration = timedelta(minutes=report.mc_remaining_time)
-    eta = datetime.now(tz=CONFIG.timezone) + remaining_duration
-    state.current_job.state = JobState.RUNNING
-    state.current_job.eta = eta
+    _post_eta(job, _estimate_eta(remaining_duration, datetime.now(tz=CONFIG.timezone)))
+    job.state = JobState.RUNNING
+    job.resumed = True
+    assert job.eta is not None
     await _update_job(
         slack,
-        state.current_job,
+        job,
         device,
         ":progress_bar:",
-        f"Resumed, done around {_format_eta(eta)}",
-        f"Print resumed, now done around {_format_eta(eta)}",
-        actions=available_actions(state.current_job),
+        _resumed_message(job.eta),
+        f"Print resumed, now done around {_format_eta(job.eta)}",
+        actions=available_actions(job),
     )
+
+
+async def _job_progressed(
+    slack: SlackClient,
+    report: BambuStatusReport,
+    state: PrinterState,
+    device: BambuDevice,
+) -> bool:
+    """
+    Estimate the finish time again, and edit the posted ETA if it is wrong.
+
+    Return True if the posted ETA changed.
+    """
+    job = state.current_job
+    assert job is not None and report.mc_remaining_time is not None
+    now = datetime.now(tz=CONFIG.timezone)
+    estimate = _estimate_eta(timedelta(minutes=report.mc_remaining_time), now)
+    if not _eta_needs_edit(job, estimate):
+        job.eta_pending_since = None
+        if job.eta_unit is not None and estimate.unit < job.eta_unit:
+            # The rounded ETA is the same, but a smaller window applies now.
+            job.eta_unit = estimate.unit
+        return False
+    if job.eta_pending_since is None:
+        job.eta_pending_since = now
+        return False
+    if now - job.eta_pending_since < _ETA_EDIT_DEBOUNCE:
+        return False
+
+    _post_eta(job, estimate)
+    assert job.eta is not None
+    if job.resumed:
+        text = f"~{job.start_message}~\n:progress_bar: {_resumed_message(job.eta)}"
+    else:
+        job.start_message = _start_message(device, job)
+        text = f":progress_bar: {job.start_message}"
+    if job.slack_thread_ts is not None:
+        try:
+            await slack.edit_message(
+                job.slack_channel or CONFIG.slack.print_notification_channel,
+                job.slack_thread_ts,
+                text,
+                blocks=_build_status_blocks(text, job.owner),
+            )
+        except SlackApiError as e:
+            logging.error(f"Failed to edit ETA: {e}")
+    return True
 
 
 async def _job_failed(
@@ -816,6 +931,14 @@ async def monitor_printer_status(
                         case (PrintJob(state=JobState.PAUSED), 'RUNNING', _):
                             await _job_resumed(slack, report, state, device)
                             lights.update(device.device_id, LightStatus.PRINTING)
+                        case (PrintJob(state=JobState.RUNNING), 'RUNNING', _):
+                            # During startup the printer holds its estimate
+                            # while it heats and calibrates, so the estimate
+                            # is not useful until the first layer starts.
+                            if not report.layer_num:
+                                continue
+                            if not await _job_progressed(slack, report, state, device):
+                                continue
                         case (PrintJob(), 'FINISH', _):
                             await _job_completed(slack, report, state, device)
                             lights.update(

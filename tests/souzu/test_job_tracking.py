@@ -18,15 +18,23 @@ from souzu.bambu.camera import P1CameraClient
 from souzu.bambu.discovery import BambuDevice
 from souzu.bambu.mqtt import BambuMqttConnection, BambuStatusReport
 from souzu.job_tracking import (
+    _ETA_MIN_FUDGE,
+    _STATE_SERIALIZER,
     JobAction,
     JobState,
     PreviousJobInfo,
     PrinterState,
     PrintJob,
+    _Estimate,
+    _estimate_eta,
+    _eta_needs_edit,
     _format_date_time,
     _format_duration,
     _format_eta,
     _format_time,
+    _fudge,
+    _job_progressed,
+    _job_resumed,
     _job_started,
     _round_up,
     _update_thread,
@@ -179,38 +187,27 @@ def test_format_eta_same_day_long_print(mocker: MockerFixture) -> None:
     mock_datetime = mocker.patch("souzu.job_tracking.datetime")
     mock_datetime.now.return_value = datetime(2023, 1, 2, 8, 0, tzinfo=tz)
 
-    eta = datetime(2023, 1, 2, 17, 10, tzinfo=tz)
-
-    assert _format_eta(eta) == "6:00 PM"
+    assert _format_eta(datetime(2023, 1, 2, 18, 0, tzinfo=tz)) == "6:00 PM"
 
 
 def test_format_eta_different_day(mocker: MockerFixture) -> None:
-    """Test the _format_eta function for times on a different day."""
-    mock_config = mocker.patch("souzu.job_tracking.CONFIG")
+    """A print over eight hours that ends on another day shows the day."""
+    tz = ZoneInfo("America/Toronto")
+    mocker.patch("souzu.job_tracking.CONFIG").timezone = tz
     mock_datetime = mocker.patch("souzu.job_tracking.datetime")
+    mock_datetime.now.return_value = datetime(2023, 1, 1, 22, 0, tzinfo=tz)
 
-    test_tz = pytz.timezone("America/New_York")
-    mock_config.timezone = test_tz
-    today = datetime(2023, 1, 1, 22, 0, 0, tzinfo=test_tz)
+    assert _format_eta(datetime(2023, 1, 2, 8, 0, tzinfo=tz)) == "8:00 AM on Monday"
 
-    mock_tomorrow = MagicMock()
-    mock_tomorrow.__sub__ = MagicMock(return_value=timedelta(hours=10))
-    mock_date = MagicMock()
-    mock_tomorrow.date = MagicMock(return_value=mock_date)
 
-    mock_datetime.now.return_value = today
+def test_format_eta_near_midnight_shows_only_time(mocker: MockerFixture) -> None:
+    """A finish on the next day that is less than eight hours away shows the time."""
+    tz = ZoneInfo("America/Toronto")
+    mocker.patch("souzu.job_tracking.CONFIG").timezone = tz
+    mock_datetime = mocker.patch("souzu.job_tracking.datetime")
+    mock_datetime.now.return_value = datetime(2023, 1, 1, 23, 0, tzinfo=tz)
 
-    mock_format_time = mocker.patch("souzu.job_tracking._format_time")
-    mock_format_date_time = mocker.patch("souzu.job_tracking._format_date_time")
-    mocker.patch("souzu.job_tracking._round_up", return_value=mock_tomorrow)
-
-    mock_format_date_time.return_value = "8:00 AM on Monday"
-
-    result = _format_eta(mock_tomorrow)
-
-    assert mock_format_date_time.called
-    assert not mock_format_time.called
-    assert result == "8:00 AM on Monday"
+    assert _format_eta(datetime(2023, 1, 2, 1, 0, tzinfo=tz)) == "1:00 AM"
 
 
 @pytest.mark.asyncio
@@ -1950,3 +1947,328 @@ async def test_cancel_then_restart_within_window_adopts_thread(
     assert state.current_job is not None
     assert state.current_job.slack_thread_ts == "1111.0001"
     assert state.previous_job is None
+
+
+_UTC_NOON = datetime(2026, 1, 1, 12, 0, tzinfo=pytz.UTC)
+
+
+def _at(hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(2026, 1, 1, hour, minute, second, tzinfo=pytz.UTC)
+
+
+def test_fudge_uses_minimum_for_short_estimates() -> None:
+    assert _fudge(timedelta(minutes=60)) == timedelta(minutes=65)
+    assert _fudge(timedelta(0)) == timedelta(minutes=5)
+
+
+def test_fudge_uses_ratio_for_long_estimates() -> None:
+    assert _fudge(timedelta(minutes=200)) == timedelta(minutes=214)
+
+
+@pytest.mark.parametrize(
+    ("remaining_minutes", "unit", "rounded"),
+    [
+        (20, timedelta(minutes=5), _at(12, 25)),
+        (49, timedelta(minutes=5), _at(12, 55)),
+        (60, timedelta(minutes=30), _at(13, 30)),
+        (500, timedelta(hours=1), _at(21, 0)),
+    ],
+)
+def test_estimate_eta_rounds_by_distance(
+    remaining_minutes: int, unit: timedelta, rounded: datetime
+) -> None:
+    estimate = _estimate_eta(timedelta(minutes=remaining_minutes), _UTC_NOON)
+    assert estimate.fudged == _UTC_NOON + _fudge(timedelta(minutes=remaining_minutes))
+    assert estimate.unit == unit
+    assert estimate.rounded == rounded
+
+
+def _estimate(fudged: datetime, now: datetime = _UTC_NOON) -> _Estimate:
+    return _estimate_eta(fudged - now - _ETA_MIN_FUDGE, now)
+
+
+@pytest.mark.parametrize(
+    ("fudged", "needs_edit"),
+    [
+        (_at(12, 35), False),
+        (_at(12, 37), False),
+        (_at(12, 37, 1), True),
+        (_at(12, 28), False),
+        (_at(12, 27, 59), True),
+    ],
+)
+def test_eta_needs_edit_outside_window(fudged: datetime, needs_edit: bool) -> None:
+    """A posted 12:35 covers 12:30 to 12:35, with two minutes of tolerance."""
+    job = PrintJob(
+        duration=timedelta(minutes=30),
+        eta=_at(12, 35),
+        eta_unit=timedelta(minutes=5),
+    )
+    assert _eta_needs_edit(job, _estimate(fudged)) is needs_edit
+
+
+def test_eta_needs_edit_when_smaller_unit_changes_eta() -> None:
+    job = PrintJob(
+        duration=timedelta(hours=2),
+        eta=_at(13, 0),
+        eta_unit=timedelta(minutes=30),
+    )
+    assert _eta_needs_edit(job, _estimate(_at(12, 42)))
+
+
+def test_eta_needs_no_edit_when_smaller_unit_keeps_eta() -> None:
+    job = PrintJob(
+        duration=timedelta(hours=2),
+        eta=_at(13, 0),
+        eta_unit=timedelta(minutes=30),
+    )
+    assert not _eta_needs_edit(job, _estimate(_at(12, 58)))
+
+
+def test_eta_needs_edit_without_posted_unit() -> None:
+    """A job from a state file of an older version has no unit."""
+    job = PrintJob(duration=timedelta(hours=2), eta=_at(13, 0))
+    assert _eta_needs_edit(job, _estimate(_at(13, 0)))
+
+
+def _progress_fixture(
+    mocker: MockerFixture, job: PrintJob
+) -> tuple[AsyncMock, MagicMock, PrinterState, BambuDevice]:
+    mock_config = mocker.patch("souzu.job_tracking.CONFIG")
+    mock_config.slack.print_notification_channel = "C_PRINTS"
+    mock_config.timezone = pytz.UTC
+    clock = mocker.patch("souzu.job_tracking.datetime")
+    clock.now.return_value = _UTC_NOON
+    device = BambuDevice(
+        device_id="SERIAL1",
+        device_name="Test Printer",
+        ip_address="192.168.1.100",
+        filename_prefix="test",
+    )
+    return AsyncMock(spec=SlackClient), clock, PrinterState(current_job=job), device
+
+
+def _remaining(minutes: int) -> BambuStatusReport:
+    return BambuStatusReport(
+        gcode_state="RUNNING", mc_remaining_time=minutes, layer_num=10
+    )
+
+
+def _posted_job(**kwargs: Any) -> PrintJob:  # noqa: ANN401
+    return PrintJob(
+        duration=timedelta(minutes=30),
+        eta=_at(12, 35),
+        eta_unit=timedelta(minutes=5),
+        slack_channel="C_PRINTS",
+        slack_thread_ts="1111.0001",
+        start_message="Test Printer: Print started, 35 minutes, done around 12:35 PM",
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_edits_after_debounce(mocker: MockerFixture) -> None:
+    job = _posted_job(owner="U123")
+    slack, clock, state, device = _progress_fixture(mocker, job)
+
+    # 40 minutes plus the 5 minute fudge ends at 12:45, later than the window.
+    assert not await _job_progressed(slack, _remaining(40), state, device)
+    assert job.eta_pending_since == _UTC_NOON
+
+    clock.now.return_value = _at(12, 1)
+    assert not await _job_progressed(slack, _remaining(39), state, device)
+    slack.edit_message.assert_not_called()
+
+    clock.now.return_value = _at(12, 2)
+    assert await _job_progressed(slack, _remaining(38), state, device)
+
+    assert job.eta == _at(12, 45)
+    assert job.eta_unit == timedelta(minutes=5)
+    assert job.eta_pending_since is None
+    assert job.start_message == (
+        "Test Printer: Print started, 35 minutes, done around 12:45 PM"
+    )
+    slack.edit_message.assert_awaited_once()
+    channel, ts, text = slack.edit_message.call_args.args
+    assert (channel, ts) == ("C_PRINTS", "1111.0001")
+    assert text == f":progress_bar: {job.start_message}"
+    blocks = slack.edit_message.call_args.kwargs["blocks"]
+    assert "Claimed by <@U123>" in str(blocks)
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_resets_debounce_inside_window(
+    mocker: MockerFixture,
+) -> None:
+    job = _posted_job()
+    slack, clock, state, device = _progress_fixture(mocker, job)
+
+    await _job_progressed(slack, _remaining(40), state, device)
+    clock.now.return_value = _at(12, 1)
+    await _job_progressed(slack, _remaining(29), state, device)
+    assert job.eta_pending_since is None
+
+    clock.now.return_value = _at(12, 2)
+    assert not await _job_progressed(slack, _remaining(40), state, device)
+    assert job.eta_pending_since == _at(12, 2)
+    slack.edit_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_keeps_resumed_text(mocker: MockerFixture) -> None:
+    job = _posted_job(resumed=True)
+    slack, clock, state, device = _progress_fixture(mocker, job)
+    start_message = job.start_message
+
+    await _job_progressed(slack, _remaining(40), state, device)
+    clock.now.return_value = _at(12, 2)
+    assert await _job_progressed(slack, _remaining(38), state, device)
+
+    assert job.start_message == start_message
+    text = slack.edit_message.call_args.args[2]
+    assert text == (f"~{start_message}~\n:progress_bar: Resumed, done around 12:45 PM")
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_narrows_unit_without_edit(
+    mocker: MockerFixture,
+) -> None:
+    job = _posted_job()
+    job.eta = _at(13, 0)
+    job.eta_unit = timedelta(minutes=30)
+    slack, clock, state, device = _progress_fixture(mocker, job)
+    clock.now.return_value = _at(12, 10)
+
+    # 43 minutes plus the 5 minute fudge ends at 12:58, which rounds to 1:00.
+    assert not await _job_progressed(slack, _remaining(43), state, device)
+
+    assert job.eta == _at(13, 0)
+    assert job.eta_unit == timedelta(minutes=5)
+    slack.edit_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_without_thread_updates_eta(
+    mocker: MockerFixture,
+) -> None:
+    job = _posted_job()
+    job.slack_thread_ts = None
+    slack, clock, state, device = _progress_fixture(mocker, job)
+
+    await _job_progressed(slack, _remaining(40), state, device)
+    clock.now.return_value = _at(12, 2)
+    assert await _job_progressed(slack, _remaining(38), state, device)
+
+    assert job.eta == _at(12, 45)
+    slack.edit_message.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_job_progressed_logs_edit_error(mocker: MockerFixture) -> None:
+    job = _posted_job()
+    slack, clock, state, device = _progress_fixture(mocker, job)
+    slack.edit_message.side_effect = SlackApiError("ratelimited", MagicMock())
+    mock_log = mocker.patch("souzu.job_tracking.logging")
+
+    await _job_progressed(slack, _remaining(40), state, device)
+    clock.now.return_value = _at(12, 2)
+    assert await _job_progressed(slack, _remaining(38), state, device)
+
+    assert job.eta == _at(12, 45)
+    mock_log.error.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_job_started_posts_fudged_eta(mocker: MockerFixture) -> None:
+    slack, _, state, device = _progress_fixture(mocker, _posted_job())
+    state.current_job = None
+    slack.post_to_channel.return_value = "1111.0001"
+
+    await _job_started(
+        slack,
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=60),
+        state,
+        device,
+        {},
+    )
+
+    job = state.current_job
+    assert job is not None
+    assert job.duration == timedelta(minutes=60)
+    assert job.eta == _at(13, 30)
+    assert job.eta_unit == timedelta(minutes=30)
+    assert job.start_message == (
+        "Test Printer: Print started, 1.5 hours, done around 1:30 PM"
+    )
+
+
+@pytest.mark.asyncio
+async def test_job_resumed_posts_fudged_eta(mocker: MockerFixture) -> None:
+    job = _posted_job(state=JobState.PAUSED, eta_pending_since=_at(11, 59))
+    slack, _, state, device = _progress_fixture(mocker, job)
+
+    await _job_resumed(slack, _remaining(20), state, device)
+
+    assert job.state == JobState.RUNNING
+    assert job.resumed
+    assert job.eta == _at(12, 25)
+    assert job.eta_unit == timedelta(minutes=5)
+    assert job.eta_pending_since is None
+    edited = slack.edit_message.call_args_list[0].args[2]
+    assert edited.endswith(":progress_bar: Resumed, done around 12:25 PM")
+
+
+@pytest.mark.asyncio
+async def test_monitor_printer_status_estimates_again_from_first_layer(
+    mocker: MockerFixture, tmp_path: Path
+) -> None:
+    """Startup reports do not change the ETA; the board updates on each edit."""
+    mocker.patch("souzu.job_tracking._STATE_DIR", AsyncPath(tmp_path))
+    job = PrintJob(duration=timedelta(hours=1))
+    state_file = tmp_path / "job.light_test.json"
+    state_file.write_text(
+        json.dumps(_STATE_SERIALIZER.unstructure(PrinterState(current_job=job)))
+    )
+    progressed = mocker.patch(
+        "souzu.job_tracking._job_progressed", side_effect=[False, True]
+    )
+    connection = _connection_yielding(
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=60),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=60, layer_num=0),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=58, layer_num=1),
+        BambuStatusReport(gcode_state="RUNNING", mc_remaining_time=57, layer_num=2),
+    )
+    status_board = MagicMock(spec=StatusBoard)
+
+    await monitor_printer_status(
+        _light_test_device(),
+        connection,
+        AsyncMock(spec=SlackClient),
+        {},
+        _NO_LIGHTS,
+        status_board,
+    )
+
+    assert [c.args[1].layer_num for c in progressed.call_args_list] == [1, 2]
+    assert status_board.changed.call_count == 1
+    status_board.register.assert_called_once()
+
+
+def test_print_job_eta_fields_round_trip() -> None:
+    job = _posted_job(eta_pending_since=_at(12, 1), resumed=True)
+    data = json.loads(json.dumps(_STATE_SERIALIZER.unstructure(job)))
+    restored = _STATE_SERIALIZER.structure(data, PrintJob)
+    assert restored.eta == job.eta
+    assert restored.eta_unit == job.eta_unit
+    assert restored.eta_pending_since == job.eta_pending_since
+    assert restored.resumed
+
+
+def test_print_job_loads_state_without_eta_fields() -> None:
+    """State files from older versions do not have the new fields."""
+    data = {"duration": 3600.0, "eta": _at(13, 0).isoformat(), "state": "running"}
+    restored = _STATE_SERIALIZER.structure(data, PrintJob)
+    assert restored.eta == _at(13, 0)
+    assert restored.eta_unit is None
+    assert restored.eta_pending_since is None
+    assert not restored.resumed

@@ -15,7 +15,7 @@ from pytest_mock import MockerFixture
 
 from souzu.bambu.discovery import BambuDevice
 from souzu.bambu.mqtt import BambuMqttConnection
-from souzu.job_tracking import JobState, PrinterState, PrintJob, round_eta
+from souzu.job_tracking import JobState, PrinterState, PrintJob
 from souzu.slack.client import SlackApiError, SlackClient
 from souzu.status_board import StatusBoard
 
@@ -46,8 +46,7 @@ def _in(delta: timedelta) -> datetime:
 
 
 def _token(eta: datetime) -> str:
-    """The Slack date token timestamp for an ETA after rounding."""
-    return f"<!date^{int(round_eta(eta)[0].timestamp())}^"
+    return f"<!date^{int(eta.timestamp())}^"
 
 
 def _texts(blocks: list[dict[str, Any]]) -> list[str]:

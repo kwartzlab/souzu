@@ -18,7 +18,7 @@ from souzu.job_tracking import (
     PrinterState,
     _format_date_time,
     _format_time,
-    round_eta,
+    is_far,
 )
 from souzu.slack.client import SlackApiError, SlackClient
 
@@ -52,14 +52,13 @@ def _slack_date(time: datetime, token_format: str, fallback: str) -> str:
 
 
 def _slack_eta(eta: datetime) -> str:
-    rounded_eta, far = round_eta(eta)
-    if far:
+    if is_far(eta):
         return _slack_date(
-            rounded_eta,
+            eta,
             "{date_short_pretty} at {time}",
-            _format_date_time(rounded_eta),
+            _format_date_time(eta),
         )
-    return _slack_date(rounded_eta, "{time}", _format_time(rounded_eta))
+    return _slack_date(eta, "{time}", _format_time(eta))
 
 
 def _section(text: str) -> dict[str, Any]:
