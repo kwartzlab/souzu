@@ -1,15 +1,18 @@
 import signal
 import typing
-from asyncio import CancelledError
-from unittest.mock import AsyncMock, Mock, call
+from asyncio import CancelledError, Event, create_task, wait_for
+from collections.abc import Callable, Coroutine
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
 from pytest_mock import MockerFixture
 
 from souzu.bambu.discovery import BambuDevice
-from souzu.commands.monitor import monitor, notify_startup
+from souzu.bambu.mqtt import BambuMqttConnection
+from souzu.commands.monitor import inner_loop, monitor, notify_startup
 from souzu.slack.client import SlackClient
 from souzu.status_board import StatusBoard
+from souzu.status_light import StatusLights
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +34,22 @@ def create_mock_device(
         ip_address=ip,
         filename_prefix=device_id,
     )
+
+
+def fake_create_task(
+    *tasks: Mock,
+) -> Callable[[Coroutine[object, object, object]], Mock]:
+    """Make a create_task stand-in that closes each coroutine instead of running it.
+
+    It returns the given tasks in order, then new mocks.
+    """
+    results = iter(tasks)
+
+    def create(coro: Coroutine[object, object, object]) -> Mock:
+        coro.close()
+        return next(results, Mock())
+
+    return create
 
 
 @pytest.mark.asyncio
@@ -57,7 +76,7 @@ async def test_monitor_signal_handler_triggers_exit(mocker: MockerFixture) -> No
     mocker.patch("souzu.commands.monitor.get_running_loop", return_value=mock_loop)
     mock_event_class = mocker.patch("souzu.commands.monitor.Event")
     mock_wait = mocker.patch("souzu.commands.monitor.wait")
-    mocker.patch("souzu.commands.monitor.create_task")
+    mocker.patch("souzu.commands.monitor.create_task", side_effect=fake_create_task())
 
     mock_event = Mock()
     mock_event_set = Mock()
@@ -94,13 +113,15 @@ async def test_monitor_waits_for_first_completed_task(mocker: MockerFixture) -> 
     mocker.patch("souzu.commands.monitor.get_running_loop")
     mocker.patch("souzu.commands.monitor.Event")
     mock_wait = mocker.patch("souzu.commands.monitor.wait")
-    mock_create_task = mocker.patch("souzu.commands.monitor.create_task")
+    mock_create_task = mocker.patch(
+        "souzu.commands.monitor.create_task", side_effect=fake_create_task()
+    )
     mock_first_completed = mocker.patch("souzu.commands.monitor.FIRST_COMPLETED")
 
     mock_wait.side_effect = CancelledError()
 
     task1, task2 = Mock(), Mock()
-    mock_create_task.side_effect = [task1, task2]
+    mock_create_task.side_effect = fake_create_task(task1, task2)
 
     await monitor()
 
@@ -113,115 +134,119 @@ async def test_monitor_waits_for_first_completed_task(mocker: MockerFixture) -> 
     assert wait_kwargs.get("return_when") == mock_first_completed
 
 
-@pytest.mark.asyncio
-async def test_device_processing_flow(mocker: MockerFixture) -> None:
-    """Test the device processing flow similar to what inner_loop does."""
-    test_device1 = create_mock_device(
-        name="Printer 1", ip="192.168.1.101", device_id="DEV1"
+def _inner_loop_fakes(
+    mocker: MockerFixture,
+    devices: list[BambuDevice],
+    failing_ids: frozenset[str] = frozenset(),
+) -> tuple[dict[str, MagicMock], AsyncMock, AsyncMock, Event]:
+    """Patch inner_loop's collaborators so that it handles the given devices.
+
+    Connections to devices in failing_ids raise ConnectionError on entry. The
+    returned event is set when monitoring starts for the last device.
+    """
+
+    async def discover(queue: typing.Any) -> None:  # noqa: ANN401
+        for device in devices:
+            await queue.put(device)
+
+    connections: dict[str, MagicMock] = {}
+
+    def connect(_tg: object, device: BambuDevice) -> MagicMock:
+        connection = MagicMock(spec=BambuMqttConnection)
+        if device.device_id in failing_ids:
+            connection.__aenter__.side_effect = ConnectionError("Failed to connect")
+        else:
+            connection.__aenter__.return_value = connection
+        connections[device.device_id] = connection
+        return connection
+
+    last_device_monitored = Event()
+
+    async def monitor_status(device: BambuDevice, *_args: object) -> None:
+        if device is devices[-1]:
+            last_device_monitored.set()
+
+    mocker.patch("souzu.commands.monitor.discover_bambu_devices", discover)
+    mocker.patch("souzu.commands.monitor.BambuMqttConnection", side_effect=connect)
+    mock_log_reports = mocker.patch(
+        "souzu.commands.monitor.log_reports", new_callable=AsyncMock
     )
-    test_device2 = create_mock_device(
-        name="Printer 2", ip="192.168.1.102", device_id="DEV2"
+    mock_monitor_status = mocker.patch(
+        "souzu.commands.monitor.monitor_printer_status",
+        new_callable=AsyncMock,
+        side_effect=monitor_status,
     )
+    return connections, mock_log_reports, mock_monitor_status, last_device_monitored
 
-    mock_tg = AsyncMock()
-    mock_stack = AsyncMock()
-    mock_connection = AsyncMock()
-    mock_slack = AsyncMock(spec=SlackClient)
-    mock_job_registry: dict[str, object] = {}
 
-    mock_connection_class = Mock(return_value=mock_connection)
+async def _run_inner_loop_until(
+    done: Event, slack: AsyncMock, board: Mock, lights: Mock
+) -> None:
+    task = create_task(inner_loop(slack, {}, board, lights))
+    await wait_for(done.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(CancelledError):
+        await task
 
-    mock_log_reports = Mock()
-    mock_monitor_status = Mock()
 
-    mocker.patch("souzu.commands.monitor.BambuMqttConnection", mock_connection_class)
-    mocker.patch("souzu.commands.monitor.log_reports", mock_log_reports)
-    mocker.patch("souzu.commands.monitor.monitor_printer_status", mock_monitor_status)
-
-    for device in [test_device1, test_device2]:
-        mock_stack.enter_async_context.return_value = mock_connection
-
-        connection = await mock_stack.enter_async_context(
-            mock_connection_class(mock_tg, device)
-        )
-
-        mock_log_reports.return_value = None
-        mock_monitor_status.return_value = None
-
-        mock_log_reports(device, connection)
-        mock_monitor_status(device, connection, mock_slack, mock_job_registry)
-
-        mock_tg.create_task(None)
-        mock_tg.create_task(None)
-
-    assert mock_connection_class.call_count == 2
-    mock_connection_class.assert_has_calls(
-        [call(mock_tg, test_device1), call(mock_tg, test_device2)]
-    )
-
-    assert mock_stack.enter_async_context.call_count == 2
-
-    assert mock_log_reports.call_count == 2
-    mock_log_reports.assert_has_calls(
-        [call(test_device1, mock_connection), call(test_device2, mock_connection)]
-    )
-
-    assert mock_monitor_status.call_count == 2
-    mock_monitor_status.assert_has_calls(
-        [
-            call(test_device1, mock_connection, mock_slack, mock_job_registry),
-            call(test_device2, mock_connection, mock_slack, mock_job_registry),
-        ]
-    )
-
-    assert mock_tg.create_task.call_count == 4
+def _mock_lights() -> Mock:
+    lights = Mock(spec=StatusLights)
+    lights.run = AsyncMock()
+    return lights
 
 
 @pytest.mark.asyncio
-async def test_device_processing_handles_exceptions(mocker: MockerFixture) -> None:
-    """Test that device processing properly handles connection exceptions."""
-    test_device = create_mock_device(
+async def test_inner_loop_monitors_each_discovered_device(
+    mocker: MockerFixture,
+) -> None:
+    devices = [
+        create_mock_device(name="Printer 1", ip="192.168.1.101", device_id="DEV1"),
+        create_mock_device(name="Printer 2", ip="192.168.1.102", device_id="DEV2"),
+    ]
+    connections, mock_log_reports, mock_monitor_status, done = _inner_loop_fakes(
+        mocker, devices
+    )
+    slack = AsyncMock(spec=SlackClient)
+    board = Mock(spec=StatusBoard)
+    lights = _mock_lights()
+
+    await _run_inner_loop_until(done, slack, board, lights)
+
+    lights.run.assert_awaited_once()
+    assert mock_log_reports.await_args_list == [
+        call(device, connections[device.device_id]) for device in devices
+    ]
+    assert mock_monitor_status.await_args_list == [
+        call(device, connections[device.device_id], slack, {}, lights, board)
+        for device in devices
+    ]
+    for connection in connections.values():
+        connection.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_inner_loop_continues_after_connection_failure(
+    mocker: MockerFixture,
+) -> None:
+    failing = create_mock_device(
         name="Failing Printer", ip="192.168.1.200", device_id="FAIL1"
     )
+    working = create_mock_device(name="Printer", ip="192.168.1.201", device_id="OK1")
+    connections, mock_log_reports, mock_monitor_status, done = _inner_loop_fakes(
+        mocker, [failing, working], failing_ids=frozenset({"FAIL1"})
+    )
+    mock_log_exception = mocker.patch("souzu.commands.monitor.logging.exception")
+    slack = AsyncMock(spec=SlackClient)
+    board = Mock(spec=StatusBoard)
+    lights = _mock_lights()
 
-    mock_tg = AsyncMock()
-    mock_stack = AsyncMock()
-
-    mock_connection_class = Mock()
-
-    mock_log_reports = Mock()
-    mock_monitor_status = Mock()
-
-    mock_log_exception = Mock()
-
-    mocker.patch("souzu.commands.monitor.BambuMqttConnection", mock_connection_class)
-    mocker.patch("souzu.commands.monitor.log_reports", mock_log_reports)
-    mocker.patch("souzu.commands.monitor.monitor_printer_status", mock_monitor_status)
-    mocker.patch("souzu.commands.monitor.logging.exception", mock_log_exception)
-
-    connection_error = ConnectionError("Failed to connect")
-    mock_stack.enter_async_context.side_effect = connection_error
-
-    try:
-        await mock_stack.enter_async_context(
-            mock_connection_class(mock_tg, test_device)
-        )
-
-        mock_tg.create_task(mock_log_reports(test_device, "never reached"))
-        mock_tg.create_task(mock_monitor_status(test_device, "never reached"))
-    except Exception:
-        mock_log_exception(
-            f"Failed to set up subscription for {test_device.device_name}"
-        )
+    await _run_inner_loop_until(done, slack, board, lights)
 
     mock_log_exception.assert_called_once_with(
-        f"Failed to set up subscription for {test_device.device_name}"
+        "Failed to set up subscription for Failing Printer"
     )
-
-    mock_log_reports.assert_not_called()
-    mock_monitor_status.assert_not_called()
-
-    mock_tg.create_task.assert_not_called()
+    mock_log_reports.assert_awaited_once_with(working, connections["OK1"])
+    mock_monitor_status.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -236,7 +261,7 @@ async def test_monitor_handles_cancelled_error(mocker: MockerFixture) -> None:
     mocker.patch("souzu.commands.monitor.get_running_loop", return_value=mock_loop)
     mocker.patch("souzu.commands.monitor.Event")
     mock_wait = mocker.patch("souzu.commands.monitor.wait")
-    mocker.patch("souzu.commands.monitor.create_task")
+    mocker.patch("souzu.commands.monitor.create_task", side_effect=fake_create_task())
 
     mock_wait.side_effect = CancelledError()
 
@@ -268,7 +293,9 @@ async def test_monitor_workflow_integration(mocker: MockerFixture) -> None:
     mocker.patch("souzu.commands.monitor.get_running_loop", return_value=mock_loop)
     mocker.patch("souzu.commands.monitor.Event", return_value=mock_exit_event)
     mocker.patch("souzu.commands.monitor.wait", mock_wait)
-    mock_create_task = mocker.patch("souzu.commands.monitor.create_task")
+    mock_create_task = mocker.patch(
+        "souzu.commands.monitor.create_task", side_effect=fake_create_task()
+    )
     mocker.patch("souzu.commands.monitor.inner_loop")
     mock_notify = mocker.patch(
         "souzu.commands.monitor.notify_startup", new_callable=AsyncMock
@@ -276,7 +303,9 @@ async def test_monitor_workflow_integration(mocker: MockerFixture) -> None:
 
     mock_notify.return_value = None
 
-    mock_create_task.side_effect = [mock_inner_loop_task, mock_exit_wait_task]
+    mock_create_task.side_effect = fake_create_task(
+        mock_inner_loop_task, mock_exit_wait_task
+    )
 
     await monitor()
 
@@ -376,7 +405,7 @@ async def test_monitor_calls_notify_startup(mocker: MockerFixture) -> None:
     mocker.patch("souzu.commands.monitor.get_running_loop")
     mocker.patch("souzu.commands.monitor.Event")
     mock_wait = mocker.patch("souzu.commands.monitor.wait")
-    mocker.patch("souzu.commands.monitor.create_task")
+    mocker.patch("souzu.commands.monitor.create_task", side_effect=fake_create_task())
 
     mock_wait.side_effect = CancelledError()
 
@@ -406,7 +435,7 @@ async def test_monitor_registers_config_handlers(
     mocker.patch("souzu.commands.monitor.get_running_loop")
     mock_event = mocker.patch("souzu.commands.monitor.Event")
     mocker.patch("souzu.commands.monitor.wait", side_effect=CancelledError())
-    mocker.patch("souzu.commands.monitor.create_task")
+    mocker.patch("souzu.commands.monitor.create_task", side_effect=fake_create_task())
 
     await monitor()
 
@@ -431,7 +460,7 @@ async def test_monitor_starts_and_stops_status_board(
     mocker.patch("souzu.commands.monitor.get_running_loop")
     mocker.patch("souzu.commands.monitor.Event")
     mocker.patch("souzu.commands.monitor.wait", side_effect=CancelledError())
-    mocker.patch("souzu.commands.monitor.create_task")
+    mocker.patch("souzu.commands.monitor.create_task", side_effect=fake_create_task())
 
     await monitor()
 

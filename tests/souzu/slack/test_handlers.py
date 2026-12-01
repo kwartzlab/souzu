@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
+from slack_sdk.web.async_client import AsyncWebClient
 
 from souzu.bambu.discovery import BambuDevice
 from souzu.bambu.mqtt import BambuMqttConnection
@@ -43,6 +44,19 @@ def _make_mock_app_and_slack() -> tuple[MagicMock, MagicMock, dict[str, Any]]:
     mock_slack.app = mock_app
     mock_slack.is_user_in_group = AsyncMock(return_value=False)
     return mock_app, mock_slack, handlers
+
+
+_POSTED_TS = "1700000000.000100"
+
+
+def _make_client() -> AsyncMock:
+    """Create a mock Slack web client whose chat_postMessage returns a response.
+
+    The handlers read fields from the response with ``.get``, which is sync.
+    """
+    client = AsyncMock(spec=AsyncWebClient)
+    client.chat_postMessage.return_value = {"ok": True, "ts": _POSTED_TS}
+    return client
 
 
 def _make_body(
@@ -102,7 +116,7 @@ class TestClaimHandler:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_body(thread_ts, user_id="U999", user_name="claimer")
 
         await handlers["claim_print"](ack=mock_ack, body=body, client=mock_client)
@@ -130,7 +144,7 @@ class TestClaimHandler:
         assert actions_kwargs["thread_ts"] == thread_ts
         assert actions_kwargs["blocks"][0]["type"] == "actions"
         # Verify actions_ts was stored on the job
-        assert job.actions_ts is not None
+        assert job.actions_ts == _POSTED_TS
         # Second call: in-thread @mention for notification
         notify_kwargs = post_calls[1].kwargs
         assert notify_kwargs["channel"] == "C456"
@@ -148,7 +162,7 @@ class TestClaimHandler:
         register_job_handlers(mock_slack, registry, lights)
 
         await handlers["claim_print"](
-            ack=AsyncMock(), body=_make_body(thread_ts), client=AsyncMock()
+            ack=AsyncMock(), body=_make_body(thread_ts), client=_make_client()
         )
 
         state = lights.state_for("SERIAL1")
@@ -169,7 +183,7 @@ class TestClaimHandler:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_body(thread_ts, user_id="U222")
 
         await handlers["claim_print"](ack=mock_ack, body=body, client=mock_client)
@@ -190,7 +204,7 @@ class TestClaimHandler:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_body("9999999999.999999")
 
         await handlers["claim_print"](ack=mock_ack, body=body, client=mock_client)
@@ -208,7 +222,7 @@ class TestClaimHandler:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_body(thread_ts)
 
         await handlers["claim_print"](ack=mock_ack, body=body, client=mock_client)
@@ -288,7 +302,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -317,7 +331,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_resume"](ack=mock_ack, body=body, client=mock_client)
@@ -342,7 +356,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_cancel"](ack=mock_ack, body=body, client=mock_client)
@@ -368,7 +382,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -393,7 +407,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -425,7 +439,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         mock_client.conversations_open.return_value = {"channel": {"id": "D_OWNER"}}
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
@@ -459,7 +473,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_photo"](ack=mock_ack, body=body, client=mock_client)
@@ -488,7 +502,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_photo"](ack=mock_ack, body=body, client=mock_client)
@@ -512,7 +526,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_STRANGER")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -540,7 +554,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_OWNER")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -559,7 +573,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, {}, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body("unknown.ts")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -577,7 +591,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts)
 
         await handlers["print_cancel"](ack=mock_ack, body=body, client=mock_client)
@@ -612,7 +626,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_ADMIN")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -639,7 +653,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_ADMIN")
 
         await handlers["print_cancel"](ack=mock_ack, body=body, client=mock_client)
@@ -670,7 +684,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         mock_client.conversations_open.return_value = {"channel": {"id": "D_ADMIN"}}
         body = _make_action_body(thread_ts, user_id="U_ADMIN")
 
@@ -699,7 +713,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_ADMIN")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -722,7 +736,7 @@ class TestActionHandlers:
         register_job_handlers(mock_slack, registry, _NO_LIGHTS)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = _make_action_body(thread_ts, user_id="U_RANDO")
 
         await handlers["print_pause"](ack=mock_ack, body=body, client=mock_client)
@@ -756,7 +770,7 @@ class TestCheckAdminHandler:
         register_admin_check_handler(mock_slack)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = {
             "user": {"id": "U_ADMIN", "name": "admin"},
             "channel": {"id": "C_ERR"},
@@ -784,7 +798,7 @@ class TestCheckAdminHandler:
         register_admin_check_handler(mock_slack)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = {
             "user": {"id": "U_NORMIE", "name": "normie"},
             "channel": {"id": "C_ERR"},
@@ -808,7 +822,7 @@ class TestCheckAdminHandler:
         register_admin_check_handler(mock_slack)
 
         mock_ack = AsyncMock()
-        mock_client = AsyncMock()
+        mock_client = _make_client()
         body = {
             "user": {"id": "U_X"},
             "channel": {"id": "C_ERR"},
